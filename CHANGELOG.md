@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+
+### Fixed
+- **Start menu:** Loft stays in the Start menu and search when you move, rename or delete the file you downloaded. It keeps a copy of its own for that
+- **Uninstall:** Removes that copy too, not only the entry in Installed apps
+
 ## 1.0.1
 
 ### New

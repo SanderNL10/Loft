@@ -26,7 +26,7 @@
 | Windows 10/11 x64 | `Loft.exe` | [Download](https://sourceforge.net/projects/loft/files/latest/download) (default) | [Latest release](https://github.com/SanderNL10/Loft/releases/latest) |
 | Windows 11 on ARM64 | `Loft-arm64.exe` | [Files, newest version folder](https://sourceforge.net/projects/loft/files/) | [Latest release](https://github.com/SanderNL10/Loft/releases/latest) |
 
-Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live anywhere, also on a USB stick. The first start adds Loft to the Start menu, Windows search and Installed apps. *Uninstall* there takes those out again.
+Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live anywhere, also on a USB stick. The first start adds Loft to the Start menu, Windows search and Installed apps, with a copy of its own in `%LOCALAPPDATA%\Programs\Loft`. You can move, rename or delete the file you downloaded, and Loft stays in the Start menu. *Uninstall* under Installed apps removes that copy again.
 
 > Windows SmartScreen may warn, because the `.exe` is not signed (*More info → Run anyway*). Every release has checksums in `SHA256SUMS.txt`.
 

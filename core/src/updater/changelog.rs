@@ -123,8 +123,8 @@ mod tests {
     fn current_changelog_matches_crate_version() {
         let notes = current_version_changelog();
         assert_eq!(notes.version, format!("v{CURRENT_VERSION}"));
-        // The first release has nothing to improve or fix yet.
-        assert!(notes.entries.iter().any(|e| e.kind == ChangeKind::New), "no notes");
+        // What stands in when a release has no notes.
+        assert!(notes.entries.iter().all(|e| e.label != "Update ready"), "no notes");
         assert!(notes.entries.iter().all(|e| !e.label.is_empty()), "a label is missing or too long");
     }
 

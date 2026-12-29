@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "loft"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "loft_core",
  "slint",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "loft_core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "blake3",
  "serde",
