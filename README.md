@@ -26,7 +26,7 @@
 | Windows 10/11 x64 | `Loft.exe` | [Download](https://sourceforge.net/projects/loft/files/latest/download) (default) | [Latest release](https://github.com/SanderNL10/Loft/releases/latest) |
 | Windows 11 on ARM64 | `Loft-arm64.exe` | [Files, newest version folder](https://sourceforge.net/projects/loft/files/) | [Latest release](https://github.com/SanderNL10/Loft/releases/latest) |
 
-Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live anywhere, also on a USB stick.
+Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live anywhere, also on a USB stick. The first start adds Loft to the Start menu, Windows search and Installed apps. *Uninstall* there takes those out again.
 
 > Windows SmartScreen may warn, because the `.exe` is not signed (*More info → Run anyway*). Every release has checksums in `SHA256SUMS.txt`.
 
@@ -49,11 +49,13 @@ Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live a
 
 **Free it**
 - **Cleanup** empties the Recycle Bin and old temporary files, and lists large leftovers worth a look
+- **Delete Contents** empties a folder and keeps the folder itself
+- **Undo** after every delete, and **Recently Deleted** to restore things from the Recycle Bin later
 - Move to the Recycle Bin or delete, open, show in Explorer, open in Terminal, copy the path, export to CSV
 
 **Every drive**
 - NTFS, FAT32, exFAT and ReFS, on GPT and MBR disks, USB drives and network drives
-- **Fast scan** reads the file list of an NTFS drive directly. It needs administrator rights. The normal scan works without.
+- **Fast scan** reads the file list of an NTFS drive directly. It is on by default and needs administrator rights. Say no, or turn it off in Settings, and the normal scan runs.
 
 <div align="center">
   <table>
@@ -87,7 +89,7 @@ You need:
 2. [Rust](https://rustup.rs), the stable MSVC toolchain
 3. [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) 2022 or newer with the C++ workload. Add the MSVC ARM64 tools to build for ARM64.
 
-Then run one of these in the project folder. The result is in `dist`.
+Then run one of these in the project folder. `Loft.exe` and `Loft-arm64.exe` land next to `Build.bat`. Without an option it asks what to build.
 
 ```bat
 Build.bat x64
@@ -110,9 +112,11 @@ A native Rust program with a [Slint](https://slint.dev) window. Nothing runs in 
 | [`core/src/treemap.rs`](core/src/treemap.rs) | Lays out and draws the map |
 | [`core/src/known.rs`](core/src/known.rs) | What well-known files are, and whether they can go |
 | [`core/src/ops.rs`](core/src/ops.rs) | Removing files, and every check before that |
+| [`core/src/recent.rs`](core/src/recent.rs) | The Recently Deleted history |
 | [`core/src/updater`](core/src/updater) | Finds new versions, verifies them, and puts the old one back if the new one cannot be started |
 | [`app/src`](app/src) | Connects the window to the core |
 | [`app/ui`](app/ui) | The design in Slint, one file per page |
+| [`tools/build.ps1`](tools/build.ps1) | What `Build.bat` runs |
 
 Found a file Loft should know about? Add a line to [`known.rs`](core/src/known.rs) or tell us on [Discord](https://discord.gg/AxVB3JEEbJ).
 

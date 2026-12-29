@@ -25,6 +25,12 @@ fn visit(s: &mut State, page: &str) {
         }
         "cleanup" => s.show(Page::Cleanup),
         "settings" => s.show(Page::Settings),
+        "deleted" => {
+            s.sample_recent();
+            s.show(Page::Deleted);
+        }
+        "toast" => s.toast_undo("Moved 4.20 GB to the Recycle Bin", 0, true),
+        "toast-off" => s.toast_undo("Deleted 4.20 GB. This cannot be undone.", 0, false),
         "open" => {
             s.toggle(0);
             s.select_row(1, false, false);

@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { Label, Bar, Button, Toggle, Appear } from "widgets.slint";
+import { Label, Bar, Button, Toggle, Appear, Pressable } from "widgets.slint";
 
 component Setting inherits Rectangle {
     in property <string> title;
@@ -64,10 +64,44 @@ export component SettingsView inherits Appear {
                 }
                 Line { }
                 Setting {
-                    title: "Always use fast scan";
-                    text: "Windows asks for administrator rights when Loft starts a scan.";
+                    title: "Use fast scan";
+                    text: "For NTFS drives. Windows asks for administrator rights when a scan starts.";
                     on: App.always-fast;
                     changed-to(value) => { App.set-always-fast(value); }
+                }
+                Line { }
+                Rectangle {
+                    height: 64px;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Label { text: "Keep Recently Deleted for"; font-size: 15px; font-weight: 600; }
+                            Label { text: "Only the list. The Recycle Bin stays as it is."; color: Theme.soft; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 2px;
+                                for choice in [{ text: "1 h", label: "1 hour", hours: 1 }, { text: "24 h", label: "24 hours", hours: 24 },
+                                    { text: "7 d", label: "7 days", hours: 168 }, { text: "30 d", label: "30 days", hours: 720 }]: Pressable {
+                                    property <bool> on: App.keep-deleted == choice.hours;
+                                    label: "Keep for " + choice.label;
+                                    accessible-role: radio-button;
+                                    accessible-checkable: true;
+                                    accessible-checked: on;
+                                    width: 48px;
+                                    height: 30px;
+                                    border-radius: 15px;
+                                    background: on ? Theme.accent : self.hovered ? #ffffff17 : transparent;
+                                    clicked => { App.set-keep-deleted(choice.hours); App.tap(); }
+                                    Label { text: choice.text; width: 100%; height: 100%; horizontal-alignment: center; font-weight: 600; color: parent.on ? Theme.on-accent : Theme.text; }
+                                }
+                            }
+                        }
+                    }
                 }
                 Line { }
                 Setting {

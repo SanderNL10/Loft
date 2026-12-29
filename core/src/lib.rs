@@ -8,6 +8,7 @@ pub mod index;
 pub mod kinds;
 pub mod known;
 pub mod ops;
+pub mod recent;
 pub mod scan;
 pub mod settings;
 pub mod treemap;

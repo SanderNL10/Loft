@@ -10,8 +10,12 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Settings {
     pub on_disk: bool,
+    /// On by default since 1.0.1. The new name leaves behind the old default that 1.0.0 wrote to every file.
+    #[serde(rename = "fast_scan")]
     pub always_fast: bool,
     pub check_updates: bool,
+    /// Hours that something stays in Recently Deleted.
+    pub keep_deleted: u32,
     /// Animations, on top of the Windows setting for them.
     pub effects: bool,
     pub sounds: bool,
@@ -24,8 +28,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             on_disk: true,
-            always_fast: false,
+            always_fast: true,
             check_updates: true,
+            keep_deleted: 24,
             effects: true,
             sounds: true,
             window: None,
@@ -81,13 +86,21 @@ mod tests {
     }
 
     #[test]
+    fn files_of_the_first_version_get_the_fast_scan() {
+        let dir = TestDir::new();
+        let old = load_from(&dir.file("old.json", br#"{"always_fast": false, "sounds": false}"#));
+        assert_eq!((old.always_fast, old.keep_deleted, old.sounds), (true, 24, false));
+    }
+
+    #[test]
     fn round_trip() {
         let dir = TestDir::new();
         let path = dir.path(r"new folder\settings.json");
         let settings = Settings {
             on_disk: false,
-            always_fast: true,
+            always_fast: false,
             check_updates: false,
+            keep_deleted: 168,
             effects: false,
             sounds: false,
             window: Some([-5, 0, 800, 600]),

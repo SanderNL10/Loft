@@ -234,6 +234,21 @@ fn attributes_that_do_not_fit_skip_the_record() {
 }
 
 #[test]
+fn extended_attributes_do_not_make_a_cloud_file() {
+    for (attributes, cloud) in [(0x20u32, false), (0x0004_0020, false), (0x0040_0020, true)] {
+        let mut data = vec![0u8; 24 + 48];
+        data[16] = 48;
+        data[20] = 24;
+        data[24 + 32..24 + 36].copy_from_slice(&attributes.to_le_bytes());
+        let mut record =
+            Record { number: 30, sequence: 1, base: 0, folder: false, flags: 0, size: 5, on_disk: 5, modified: 0 };
+        let attribute = Attribute { kind: 0x10, id: 0, name: &[], data: &data };
+        read_attribute(&attribute, 30, false, &mut record, &mut Parsed::default()).unwrap();
+        assert_eq!(record.flags & flags::CLOUD != 0, cloud, "{attributes:#x}");
+    }
+}
+
+#[test]
 fn parent_cycles_end() {
     let mut part = Parsed::default();
     let record = |number, folder, size| Record {

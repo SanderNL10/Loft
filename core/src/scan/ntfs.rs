@@ -14,7 +14,7 @@ use windows::Win32::System::Ioctl::{
     FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER, VOLUME_DISK_EXTENTS,
 };
 
-use super::walk::{CLOUD_ATTRIBUTES, is_name_surrogate};
+use super::walk::is_name_surrogate;
 use super::{Control, Progress, volumes};
 use crate::index::{Index, IndexBuilder, Meta, NodeId, ROOT, encode_name, flags};
 
@@ -27,6 +27,8 @@ const FIRST_USER_RECORD: u32 = 16;
 /// Far more records than any real volume has, and it keeps numbers inside u32.
 const MAX_RECORDS: u64 = 1 << 28;
 const REFERENCE: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// Recall on data access. Listings also know recall on open, but on disk that bit means "has extended attributes".
+const CLOUD_ATTRIBUTE: u32 = 0x0040_0000;
 
 /// Reading a volume at a position, so that parsing can be tested from files.
 pub(crate) trait ReadAt {
@@ -150,15 +152,14 @@ impl Attribute<'_> {
     }
 }
 
-/// The attributes of a record, or `None` if any of them runs outside it or has no length.
-fn attributes(record: &[u8]) -> Option<Vec<Attribute<'_>>> {
+/// Hands every attribute of a record to `each`. `None` if one runs outside it or has no length, or if `each` gave up.
+fn each_attribute<'a>(record: &'a [u8], mut each: impl FnMut(Attribute<'a>) -> Option<()>) -> Option<()> {
     let used = (u32_at(record, 24)? as usize).min(record.len());
     let mut at = usize::from(u16_at(record, 20)?);
-    let mut all = Vec::with_capacity(8);
     loop {
         let kind = u32_at(record.get(..used)?, at)?;
         if kind == u32::MAX {
-            return Some(all);
+            return Some(());
         }
         let length = u32_at(record, at + 4)? as usize;
         if length < 24 {
@@ -167,9 +168,18 @@ fn attributes(record: &[u8]) -> Option<Vec<Attribute<'_>>> {
         let data = record.get(..used)?.get(at..at.checked_add(length)?)?;
         let name_at = usize::from(u16_at(data, 10)?);
         let name = data.get(name_at..name_at.checked_add(usize::from(data[9]) * 2)?)?;
-        all.push(Attribute { kind, id: u16_at(data, 14)?, name, data });
+        each(Attribute { kind, id: u16_at(data, 14)?, name, data })?;
         at += length;
     }
+}
+
+fn attributes(record: &[u8]) -> Option<Vec<Attribute<'_>>> {
+    let mut all = Vec::new();
+    each_attribute(record, |a| {
+        all.push(a);
+        Some(())
+    })?;
+    Some(all)
 }
 
 /// One record that is in use.
@@ -211,7 +221,9 @@ pub(crate) fn parse_records(data: &[u8], record_size: usize, fixups_applied: boo
     let mut fixed = vec![0u8; record_size];
     for (i, raw) in data.chunks_exact(record_size).enumerate() {
         let number = first + i as u64;
-        if number >= MAX_RECORDS || !raw.starts_with(b"FILE") {
+        // Free records are skipped before the copy. Fixups never touch the flags.
+        let in_use = u16_at(raw, 22).is_some_and(|state| state & 1 != 0);
+        if number >= MAX_RECORDS || !raw.starts_with(b"FILE") || !in_use {
             continue;
         }
         let record = if fixups_applied {
@@ -229,9 +241,6 @@ pub(crate) fn parse_records(data: &[u8], record_size: usize, fixups_applied: boo
 
 fn parse_record(record: &[u8], number: u32, out: &mut Parsed) -> Option<()> {
     let state = u16_at(record, 22)?;
-    if state & 1 == 0 {
-        return None;
-    }
     let base = u64_at(record, 32)?;
     let owner = if base == 0 { number } else { u32::try_from(base & REFERENCE).ok()? };
     let mut found = Record {
@@ -245,12 +254,7 @@ fn parse_record(record: &[u8], number: u32, out: &mut Parsed) -> Option<()> {
         modified: 0,
     };
     let (names, units) = (out.names.len(), out.units.len());
-    let parsed = attributes(record).and_then(|all| {
-        for attribute in &all {
-            read_attribute(attribute, owner, base != 0, &mut found, out)?;
-        }
-        Some(())
-    });
+    let parsed = each_attribute(record, |a| read_attribute(&a, owner, base != 0, &mut found, out));
     if parsed.is_none() {
         out.names.truncate(names);
         out.units.truncate(units);
@@ -266,7 +270,7 @@ fn read_attribute(a: &Attribute, owner: u32, extension: bool, record: &mut Recor
         0x10 => {
             let value = a.value()?;
             record.modified = u64_at(value, 8)? as i64;
-            if u32_at(value, 32)? & CLOUD_ATTRIBUTES != 0 {
+            if u32_at(value, 32)? & CLOUD_ATTRIBUTE != 0 {
                 record.flags |= flags::CLOUD;
             }
         }
@@ -409,7 +413,8 @@ impl Table {
     fn into_tree(mut self, root_path: PathBuf, cancel: &dyn Fn() -> bool) -> io::Result<IndexBuilder> {
         self.apply_extensions();
         // The name that carries the size comes first for every record.
-        self.names.sort_unstable_by_key(|n| (n.record, n.in_extension, n.id));
+        // Numbers repeat between extension records, and the parent keeps the choice the same in every scan.
+        self.names.sort_unstable_by_key(|n| (n.record, n.in_extension, n.id, n.parent));
         let parent_of = |name: &Name| {
             let parent = self.slot(name.parent)?;
             let number = (name.parent & REFERENCE) as u32;
@@ -685,7 +690,9 @@ fn locate_table(volume: &mut dyn ReadAt, boot: &Boot) -> io::Result<(Vec<Extent>
     let zero = read_record(volume, boot.mft, boot.record)?;
     let all = attributes(&zero).ok_or_else(damaged)?;
     let data = all.iter().find(|a| a.kind == 0x80 && a.name.is_empty() && !a.resident()).ok_or_else(damaged)?;
-    let length = u64_at(data.data, 48).ok_or_else(damaged)?.min(boot.total);
+    // What lies past the initialized part is left over from whatever used that place before.
+    let ready = u64_at(data.data, 56).ok_or_else(damaged)?;
+    let length = u64_at(data.data, 48).ok_or_else(damaged)?.min(ready).min(boot.total);
     let mut extents = Vec::new();
     runs(data, boot, &mut extents).ok_or_else(damaged)?;
 

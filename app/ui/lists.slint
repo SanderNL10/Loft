@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { FileRow, DupeRow, SortBy } from "data.slint";
+import { FileRow, DupeRow, SortBy, Page } from "data.slint";
 import { App } from "state.slint";
 import { Picture, Pressable, IconButton, HeaderCell, Label, Bar, Button, Check, Appear, Empty } from "widgets.slint";
 import { SidePanel } from "folders.slint";
@@ -262,6 +262,13 @@ export component CleanupView inherits Appear {
                 act => { App.clean-place(i); }
             }
             PlaceLine {
+                icon: @image-url("icons/refresh.svg");
+                name: "Recently Deleted";
+                detail: "What Loft deleted, and what can still come back";
+                action: "Open";
+                act => { App.show(Page.deleted); }
+            }
+            PlaceLine {
                 icon: @image-url("icons/dir-windows.svg");
                 name: "Windows files";
                 detail: "Old updates and system files. Windows removes these itself.";
@@ -282,6 +289,43 @@ export component CleanupView inherits Appear {
                 size: entry.size;
                 action: "Show";
                 act => { App.show-entry(entry.id); }
+            }
+        }
+    }
+}
+
+export component DeletedView inherits Appear {
+    if App.deleted.length == 0: Empty {
+        title: "Nothing deleted lately";
+        text: "Files and folders that you delete in Loft show up here.";
+    }
+    if App.deleted.length > 0: ScrollView {
+        content-width: self.visible-width;
+        VerticalLayout {
+            padding-left: Theme.side;
+            padding-right: Theme.side;
+            padding-bottom: 24px;
+            alignment: start;
+            Text { text: App.deleted-note; color: Theme.soft; font-size: Theme.body; wrap: word-wrap; }
+            for entry[i] in App.deleted: Rectangle {
+                height: 88px;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    spacing: 18px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+                        Label { text: entry.name; font-size: 16px; font-weight: 600; }
+                        Label { text: entry.place; color: Theme.soft; }
+                        Label { text: entry.status; }
+                    }
+                    Label { text: entry.size; font-size: 16px; font-weight: 600; }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { text: "Restore"; danger: entry.ready; enabled: entry.ready; clicked => { App.restore-deleted(i); } }
+                    }
+                }
             }
         }
     }

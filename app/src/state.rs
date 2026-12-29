@@ -1,7 +1,8 @@
 //! What the app is showing: the scan, its index, and everything that follows from them.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -13,6 +14,7 @@ use loft_core::dupes::DupeScan;
 use loft_core::index::{Index, NodeId, ROOT, flags};
 use loft_core::history::{self, Grown};
 use loft_core::ops;
+use loft_core::recent::Batch;
 use loft_core::kinds::{KINDS, Kind};
 use loft_core::known;
 use loft_core::treemap::Highlight;
@@ -125,7 +127,20 @@ pub struct State {
     pub update: Option<ReleaseInfo>,
     pub staged: Option<PathBuf>,
 
+    /// Recently Deleted, newest first.
+    pub recent: Vec<Batch>,
+    /// How many items of each batch the Recycle Bin still holds.
+    pub recent_live: HashMap<u64, usize>,
+    /// The scan each batch was in, and the entries it took out of it, to show them again after a restore.
+    pub recent_nodes: HashMap<u64, (u64, Vec<(OsString, NodeId)>)>,
+    pub recent_busy: bool,
+    pub recent_checked: Instant,
+    /// After how many days Windows clears the Recycle Bin by itself.
+    pub bin_days: Option<u32>,
+
     toast_timer: Timer,
+    /// What Undo in the message restores.
+    toast_batch: u64,
     pub resize_timer: Timer,
 }
 
@@ -181,7 +196,14 @@ impl State {
             dialog_gen: 0,
             update: None,
             staged: None,
+            recent: Vec::new(),
+            recent_live: HashMap::new(),
+            recent_nodes: HashMap::new(),
+            recent_busy: false,
+            recent_checked: Instant::now(),
+            bin_days: None,
             toast_timer: Timer::default(),
+            toast_batch: 0,
             resize_timer: Timer::default(),
         }
     }
@@ -198,6 +220,7 @@ impl State {
             || self.files_busy
             || self.dupe_scan.is_some()
             || self.places_busy
+            || self.recent_busy
             || self.planning)
     }
 
@@ -216,6 +239,22 @@ impl State {
     }
 
     pub fn toast(&mut self, text: &str) {
+        self.show_toast(text, 0);
+    }
+
+    /// A message about something deleted, with Undo. Without `can` the button is there, but off.
+    pub fn toast_undo(&mut self, text: &str, batch: u64, can: bool) {
+        self.toast_batch = batch;
+        self.show_toast(text, if can { 1 } else { 2 });
+    }
+
+    pub fn undo(&mut self) {
+        self.app().set_toast(Default::default());
+        self.restore_batch(self.toast_batch);
+    }
+
+    fn show_toast(&mut self, text: &str, undo: i32) {
+        self.app().set_toast_undo(undo);
         self.app().set_toast(text.into());
         self.toast_timer.start(TimerMode::SingleShot, TOAST_TIME, || {
             with(|s| s.app().set_toast(Default::default()));
@@ -272,7 +311,12 @@ impl State {
     pub fn wants_restart(&self, mount: &Path) -> bool {
         self.settings.always_fast
             && !self.elevated
-            && self.volumes.iter().any(|v| same_folder(&v.mount, mount) && v.fs.eq_ignore_ascii_case("NTFS"))
+            && self.volumes.iter().any(|v| same_folder(&v.mount, mount) && can_be_fast(v))
+    }
+
+    /// Whether `folder` is on a drive that administrator rights help with.
+    pub fn rights_help(&self, folder: &Path) -> bool {
+        self.volumes.iter().any(|v| folder.starts_with(&v.mount) && can_be_fast(v))
     }
 
     pub fn scan_drive(&mut self, drive: usize) {
@@ -441,8 +485,7 @@ impl State {
             format!("Scanned in {}", format::seconds(result.elapsed.as_secs_f64()))
         };
         let locked = format::plural(u64::from(result.denied), "locked folder");
-        // Rights help only where the fast scan works.
-        let can_help = !self.elevated && self.volumes.iter().any(|v| self.root.starts_with(&v.mount) && v.fs == "NTFS");
+        let can_help = !self.elevated && self.rights_help(&self.root);
         let locked = if result.denied > 0 && can_help { format!("Include {locked}") } else { String::new() };
         if result.denied > 0 && locked.is_empty() {
             note += &format!(", {} without access", format::plural(u64::from(result.denied), "folder"));
@@ -661,7 +704,7 @@ impl State {
     pub fn view(&self) -> View {
         let app = self.win.global::<App>();
         match app.get_page() {
-            Page::Start | Page::Settings => View::Other,
+            Page::Start | Page::Settings | Page::Deleted => View::Other,
             _ if app.get_scanning() => View::Other,
             _ if !app.get_query().is_empty() => View::Files,
             Page::Folders => View::Tree,
@@ -672,7 +715,7 @@ impl State {
     }
 
     pub fn show(&mut self, page: Page) {
-        if self.scan.is_some() && !matches!(page, Page::Start | Page::Folders | Page::Settings) {
+        if self.scan.is_some() && !matches!(page, Page::Start | Page::Folders | Page::Settings | Page::Deleted) {
             return;
         }
         let app = self.win.global::<App>();
@@ -696,6 +739,7 @@ impl State {
                 self.load_places();
                 self.find_spare();
             }
+            Page::Deleted => self.check_recent(),
             _ => {}
         }
         self.refresh_focus();
@@ -897,6 +941,11 @@ impl State {
             });
         });
     }
+}
+
+/// A network drive also calls itself NTFS, but its file list cannot be read, and as administrator it is not even there.
+fn can_be_fast(v: &Volume) -> bool {
+    v.fs.eq_ignore_ascii_case("NTFS") && v.kind != VolumeKind::Network
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {

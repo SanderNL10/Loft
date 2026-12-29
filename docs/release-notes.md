@@ -1,26 +1,23 @@
-The first version of Loft, a disk space analyzer for Windows 10 and 11.
+Loft 1.0.1 brings back what you deleted, scans fast by default and shows up in Windows like any other app.
 
 ### New
-- **Shelf:** The biggest folders as boxes, as wide as the space they take. Click one to open it
-- **Folders:** Every folder and file sorted by size, with a bar that shows what kind of files are inside
-- **Map:** A treemap of the whole drive that zooms into folders, colored by kind of file
-- **Largest files:** The biggest files on the drive, sorted by size, date or name
-- **Kinds:** Space taken by videos, games, apps, pictures and more. Pick one for its largest files
-- **Grew since:** Scan a drive again on a later day to see which folders grew
-- **Icons:** Own icons for 17 sorts of files and the well-known folders
-- **What is this:** A short answer for well-known large files, and whether they can go
-- **Duplicates:** Finds files with the same content, not only the same name
-- **Search:** By name, path, type and size, also within one kind of file
-- **Fast scan:** Reads the file list of NTFS drives directly when run as administrator
-- **Every drive:** FAT32, exFAT, ReFS, USB and network drives work too
-- **Cleanup:** Empties the Recycle Bin and old temporary files, and lists large leftovers worth a look
-- **Safe deleting:** Recycle Bin by default, and Windows folders are protected
-- **File actions:** Open, show in Explorer, open in Terminal, copy path and export to CSV
-- **Keyboard:** Arrows, Enter, Delete, F5, Ctrl+F, Ctrl+1 to 5 and the menu key
-- **Effects and sounds:** Smooth animations and short sounds, each with its own switch
-- **Updates:** From SourceForge, verified with SHA-256
-- **Light:** Needs about 15 MB of memory in a normal window, plus about 120 bytes for each file it finds
-- **Portable:** One exe for x64 and one for ARM64, without an installer
+- **Undo:** After every delete, a message with an Undo button stays for 5 seconds
+- **Recently Deleted:** Lists what Loft deleted, how long it stays there, and restores it from the Recycle Bin
+- **Delete Contents:** Right-click a folder to empty it and keep the folder itself
+- **History time:** Keep Recently Deleted for 1 hour, 24 hours, 7 days or 30 days, in Settings
+- **Windows app:** Opening Loft once adds it to the Start menu, Windows search and Installed apps
+
+### Changed
+- **Fast scan:** Now on by default for NTFS drives. Turn it off in Settings if you do not want the administrator question
+- **Faster reading:** The fast scan skips unused records and needs less memory work for each file
+- **Build.bat:** Shows a menu, builds x64 and ARM64 side by side, and puts the exes in the main folder
+
+### Fixed
+- **Network drives:** The fast scan no longer asks for administrator rights on network drives, where it cannot work
+- **Leftover records:** The fast scan no longer reads the unused end of the file list, which can hold old data
+- **Missing sizes:** The fast scan counted files with extended attributes, such as many Windows files, as taking no space
+- **Hard links:** The fast scan counts a file with many names under the same name every time
+- **Deleted for good:** Loft now says so when Windows deletes something without using the Recycle Bin
 
 ### Downloads
 - **`Loft.exe`**: Windows 10 and 11, x64

@@ -8,7 +8,7 @@ import "../assets/fonts/LoftSans-Bold.ttf";
 import { StartView } from "start.slint";
 import { FoldersView } from "folders.slint";
 import { MapView } from "map.slint";
-import { FilesView, DuplicatesView, CleanupView } from "lists.slint";
+import { FilesView, DuplicatesView, CleanupView, DeletedView } from "lists.slint";
 import { SettingsView } from "settings.slint";
 
 export { App, Theme }
@@ -84,7 +84,7 @@ export component MainWindow inherits Window {
     resize-border-width: self.maximized ? 0px : 6px;
 
     property <bool> keyboard;
-    property <bool> searching: App.query != "" && App.page != Page.settings;
+    property <bool> searching: App.query != "" && App.page != Page.settings && App.page != Page.deleted;
     property <string> hovered-text;
     property <length> menu-x;
     property <length> menu-y;
@@ -246,8 +246,17 @@ export component MainWindow inherits Window {
                     alignment: center;
                     IconButton { label: "Up one folder"; icon: @image-url("icons/back.svg"); background: self.hovered ? #434347 : #38383b; clicked => { App.go-up(); } }
                 }
+                if App.page == Page.deleted: VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        label: "Back";
+                        icon: @image-url("icons/back.svg");
+                        background: self.hovered ? #434347 : #38383b;
+                        clicked => { App.show(!App.has-scan ? Page.start : App.scanning ? Page.folders : Page.cleanup); }
+                    }
+                }
                 Headline {
-                    text: App.page == Page.settings ? "Settings" : root.searching ? "Search results" : sized ? App.total-size
+                    text: App.page == Page.settings ? "Settings" : App.page == Page.deleted ? "Recently Deleted" : root.searching ? "Search results" : sized ? App.total-size
                         : App.page == Page.largest ? "Largest files" : App.page == Page.duplicates ? "Duplicates" : "Cleanup";
                     horizontal-stretch: 0;
                 }
@@ -317,7 +326,7 @@ export component MainWindow inherits Window {
                     padding-top: 5px;
                     IconButton { label: "Scan again"; icon: @image-url("icons/refresh.svg"); clicked => { App.rescan(); } }
                 }
-                if App.scanning && App.page != Page.settings: VerticalLayout {
+                if App.scanning && App.page != Page.settings && App.page != Page.deleted: VerticalLayout {
                     alignment: center;
                     Button { text: "Cancel"; clicked => { App.cancel-scan(); } }
                 }
@@ -343,6 +352,7 @@ export component MainWindow inherits Window {
                 }
                 if !root.searching && App.page == Page.duplicates: DuplicatesView { menu(x, y) => { root.open-menu(x, y); } }
                 if !root.searching && App.page == Page.cleanup: CleanupView { }
+                if App.page == Page.deleted: DeletedView { }
                 if App.page == Page.start: StartView { }
                 if App.page == Page.settings: SettingsView { }
             }
@@ -402,8 +412,8 @@ export component MainWindow inherits Window {
         x: (parent.width - self.width) / 2;
         y: shown ? 68px : 56px;
         width: min(root.width - 60px, toast-line.preferred-width);
-        height: 40px;
-        border-radius: 20px;
+        height: 44px;
+        border-radius: 22px;
         background: #47474b;
         opacity: shown ? 1 : 0;
         visible: self.opacity > 0;
@@ -414,8 +424,19 @@ export component MainWindow inherits Window {
         changed shown => { if (shown) { last = App.toast; } }
         toast-line := HorizontalLayout {
             padding-left: 18px;
-            padding-right: 18px;
+            padding-right: App.toast-undo == 0 ? 18px : 7px;
+            spacing: 14px;
             Label { text: App.toast != "" ? App.toast : last; font-weight: 500; }
+            if App.toast-undo != 0: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Undo";
+                    height: 30px;
+                    danger: App.toast-undo == 1;
+                    enabled: App.toast-undo == 1 && App.toast != "";
+                    clicked => { App.undo(); }
+                }
+            }
         }
     }
 

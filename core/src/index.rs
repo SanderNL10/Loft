@@ -710,6 +710,58 @@ impl Index {
         }
     }
 
+    /// Puts an entry back that `remove` took out. False when it was not removed, or its folder is gone too.
+    pub fn restore(&mut self, id: NodeId) -> bool {
+        if id == ROOT || !self.has(id, flags::REMOVED) || self.has(self.parent(id), flags::REMOVED) {
+            return false;
+        }
+        let back = *self.node(id);
+        let slot = self.nodes[back.parent as usize].slot as usize;
+        let start = self.folders[slot].first_child as usize;
+        let end = start + self.folders[slot].child_count as usize;
+        // Removed entries wait right behind the ones that are left.
+        let Some(position) = self.children[end..].iter().position(|&c| c == id) else { return false };
+        self.children[end..=end + position].rotate_right(1);
+        self.folders[slot].child_count += 1;
+
+        // Only what was there when it was removed: earlier removals are no longer among the children.
+        let mut stack = vec![id];
+        while let Some(at) = stack.pop() {
+            self.nodes[at as usize].flags &= !flags::REMOVED;
+            stack.extend_from_slice(self.children(at));
+            if self.is_live_file(at) {
+                let (size, on_disk) = (self.size(at), self.on_disk(at));
+                let stat = &mut self.types[usize::from(self.nodes[at as usize].slot as u16)];
+                stat.files += 1;
+                stat.size = stat.size.saturating_add(size);
+                stat.on_disk = stat.on_disk.saturating_add(on_disk);
+            }
+        }
+
+        let (files, back_mix) = (self.files(id), self.mix(id));
+        let folders = self.folders(id) + u32::from(back.flags & flags::FOLDER != 0);
+        let mut at = back.parent;
+        loop {
+            let node = &mut self.nodes[at as usize];
+            node.size = node.size.saturating_add(back.size);
+            node.on_disk = node.on_disk.saturating_add(back.on_disk);
+            let up = node.parent;
+            let folder = &mut self.folders[node.slot as usize];
+            folder.files = folder.files.saturating_add(files);
+            folder.folders = folder.folders.saturating_add(folders);
+            for kind in bits(folder.kinds_inside) {
+                let value = &mut self.mix[folder.at(kind)];
+                *value = value.saturating_add(back_mix[kind]);
+            }
+            if at == ROOT {
+                break;
+            }
+            at = up;
+        }
+        self.sort();
+        true
+    }
+
     /// Moves a child that became smaller to its new place.
     fn resort_child(&mut self, parent: NodeId, child: NodeId) {
         let Some(folder) = self.folder(parent) else { return };
@@ -874,6 +926,36 @@ mod tests {
         i.remove(ROOT);
         assert_eq!(i.files(ROOT), 2);
         assert_eq!(i.types_by_weight().len(), 1);
+    }
+
+    #[test]
+    fn restoring_undoes_a_removal() {
+        let (fresh, [loose, b, a, small, big, c, photo]) = sample();
+        let same = |i: &Index| {
+            for id in 0..i.len() as NodeId {
+                assert!(!i.has(id, flags::REMOVED));
+                assert_eq!(i.children(id), fresh.children(id));
+                assert_eq!((i.size(id), i.on_disk(id)), (fresh.size(id), fresh.on_disk(id)));
+                assert_eq!((i.files(id), i.folders(id), i.mix(id)), (fresh.files(id), fresh.folders(id), fresh.mix(id)));
+            }
+            assert_eq!(i.types_by_weight(), fresh.types_by_weight());
+            assert_eq!(i.kinds_by_weight(), fresh.kinds_by_weight());
+        };
+        let mut i = fresh.clone();
+        for id in [loose, b, a, small, big, c, photo] {
+            i.remove(id);
+            assert!(i.restore(id) && !i.restore(id));
+            same(&i);
+        }
+        // In another order than they were removed, and one inside the other.
+        for id in [small, a, loose] {
+            i.remove(id);
+        }
+        assert!(!i.restore(small), "its folder is gone");
+        assert!(i.restore(a) && i.has(small, flags::REMOVED));
+        assert_eq!(i.children(a), [big]);
+        assert!(i.restore(loose) && i.restore(small));
+        same(&i);
     }
 
     #[test]

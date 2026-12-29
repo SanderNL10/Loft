@@ -74,6 +74,15 @@ pub fn date(filetime: i64) -> String {
     }
 }
 
+/// "45 minutes", "23 hours" or "6 days", rounded up.
+pub fn span(seconds: u64) -> String {
+    match seconds {
+        s if s <= 3600 => plural(s.div_ceil(60).max(1), "minute"),
+        s if s <= 48 * 3600 => plural(s.div_ceil(3600), "hour"),
+        s => plural(s.div_ceil(24 * 3600), "day"),
+    }
+}
+
 /// "0:42" or "12:05".
 pub fn clock(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)

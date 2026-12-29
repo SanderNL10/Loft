@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, E_ABORT, ERROR_CANCELLED, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::*;
@@ -280,9 +281,18 @@ pub enum Removal {
     Permanent,
 }
 
+/// Where something came from, and where the Recycle Bin keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binned {
+    pub original: OsString,
+    pub stored: OsString,
+}
+
 #[derive(Debug, Default)]
 pub struct Removed {
     pub done: Vec<PathBuf>,
+    /// For each of `done` its place in the Recycle Bin, or `None` when it is gone for good.
+    pub bin: Vec<Option<Binned>>,
     pub failed: Vec<(PathBuf, String)>,
 }
 
@@ -298,7 +308,10 @@ pub fn remove(items: &[Expect], how: Removal, owner: isize) -> Result<Removed, S
                 let mut taken = 0;
                 for item in items {
                     match remove_one(item, how, owner, &mut taken) {
-                        Ok(()) => removed.done.push(item.path.clone()),
+                        Ok(binned) => {
+                            removed.done.push(item.path.clone());
+                            removed.bin.push(binned);
+                        }
                         Err(why) => removed.failed.push((item.path.clone(), why)),
                     }
                 }
@@ -449,6 +462,8 @@ fn display_path(item: &IShellItem) -> Option<OsString> {
 struct Outcome {
     refused: Option<&'static str>,
     failed: Option<HRESULT>,
+    /// The place in the bin.
+    stored: Option<OsString>,
 }
 
 /// Last look right before the shell deletes, and the only proof that something reached the bin.
@@ -496,8 +511,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         if let Ok(mut outcome) = self.outcome.lock() {
             if result.is_err() {
                 outcome.failed.get_or_insert(result);
-            } else if self.recycle && self.is_target(&item) && created.is_none() {
-                outcome.refused = Some("Windows deleted it for good instead of using the Recycle Bin");
+            } else if self.recycle && self.is_target(&item) {
+                outcome.stored = created.as_ref().and_then(display_path);
             }
         }
         Ok(())
@@ -550,7 +565,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 const NO_BIN: &str = "The Recycle Bin cannot take this. Delete it permanently instead";
 
 /// One shell operation per item, so that one failure does not stop the others.
-fn remove_one(expect: &Expect, how: Removal, owner: isize, taken: &mut u64) -> Result<(), String> {
+fn remove_one(expect: &Expect, how: Removal, owner: isize, taken: &mut u64) -> Result<Option<Binned>, String> {
     let target = Arc::new(Target::open(expect)?);
     let recycle = how == Removal::Recycle;
     if recycle && !can_recycle(&target.real, taken) {
@@ -562,7 +577,7 @@ fn remove_one(expect: &Expect, how: Removal, owner: isize, taken: &mut u64) -> R
     }
     let fail = |e: windows::core::Error| format!("Windows could not delete it: {}", e.message());
     let outcome = Arc::new(Mutex::new(Outcome::default()));
-    let (performed, aborted) = unsafe {
+    let (performed, aborted, original) = unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(fail)?;
         // Connected elements would take a folder "page_files" along with "page.htm".
         let mut flags =
@@ -581,12 +596,12 @@ fn remove_one(expect: &Expect, how: Removal, owner: isize, taken: &mut u64) -> R
             return Err("Windows reads this name as a different file".to_string());
         }
         let sink: IFileOperationProgressSink =
-            Sink { target: target.clone(), name, recycle, outcome: outcome.clone() }.into();
+            Sink { target: target.clone(), name: name.clone(), recycle, outcome: outcome.clone() }.into();
         operation.DeleteItem(&item, &sink).map_err(fail)?;
         let performed = operation.PerformOperations();
-        (performed, operation.GetAnyOperationsAborted().is_ok_and(|a| a.as_bool()))
+        (performed, operation.GetAnyOperationsAborted().is_ok_and(|a| a.as_bool()), name)
     };
-    let outcome = outcome.lock().map_err(|_| "Deleting stopped unexpectedly")?;
+    let mut outcome = outcome.lock().map_err(|_| "Deleting stopped unexpectedly")?;
     if let Some(why) = outcome.refused {
         return Err(why.to_string());
     }
@@ -597,7 +612,89 @@ fn remove_one(expect: &Expect, how: Removal, owner: isize, taken: &mut u64) -> R
     if aborted || fs::symlink_metadata(&target.real).is_ok() {
         return Err("Not all of it could be deleted. Something may be in use".to_string());
     }
+    Ok(outcome.stored.take().map(|stored| Binned { original, stored }))
+}
+
+const NOT_IN_BIN: &str = "It is no longer in the Recycle Bin";
+
+/// The path that a `$I` file of the Recycle Bin gives for its `$R` twin.
+fn recorded_path(info: &[u8]) -> Option<OsString> {
+    // Version 2, size, time of deletion, then the length of the name and the name.
+    if info.get(..8)? != 2u64.to_le_bytes() {
+        return None;
+    }
+    let units = u32::from_le_bytes(info.get(24..28)?.try_into().ok()?) as usize;
+    let name = info.get(28..28usize.checked_add(units.checked_mul(2)?)?)?;
+    let name: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(from_wide(&name))
+}
+
+/// The `$I` file next to something in the bin, if the bin still holds exactly what was put there.
+/// The history is a file anyone can change, so nothing outside a Recycle Bin is ever accepted.
+fn bin_record(binned: &Binned) -> Option<PathBuf> {
+    let stored = Path::new(&binned.stored);
+    let rest = stored.file_name()?.to_str()?.strip_prefix("$R")?;
+    let account = stored.parent()?;
+    let bin = account.parent()?;
+    let is_bin = bin.file_name()?.eq_ignore_ascii_case("$Recycle.Bin")
+        && account.file_name()?.to_str()?.starts_with("S-")
+        && stored.is_absolute()
+        && is_exact_name(stored);
+    let same_drive = parts(Path::new(&binned.original))?.starts_with(&parts(bin.parent()?)?);
+    if !is_bin || !same_drive {
+        return None;
+    }
+    fs::symlink_metadata(stored).ok()?;
+    let info = account.join(format!("$I{rest}"));
+    let mut bytes = Vec::new();
+    File::open(&info).ok()?.take(64 * 1024 + 28).read_to_end(&mut bytes).ok()?;
+    recorded_path(&bytes)?.eq_ignore_ascii_case(&binned.original).then_some(info)
+}
+
+pub fn in_bin(binned: &Binned) -> bool {
+    bin_record(binned).is_some()
+}
+
+/// Moves something from the Recycle Bin back to where it was. Never replaces anything.
+pub fn restore(binned: &Binned) -> Result<(), String> {
+    let original = Path::new(&binned.original);
+    let info = bin_record(binned).ok_or(NOT_IN_BIN)?;
+    if !is_exact_name(original) {
+        return Err("Windows cannot safely restore a name that ends in a dot or a space".to_string());
+    }
+    if let Some(reason) = blocked_reason(original) {
+        return Err(reason.to_string());
+    }
+    if fs::symlink_metadata(original).is_ok() {
+        return Err("Something with the same name is there already".to_string());
+    }
+    let folder = original.parent().ok_or(NOT_IN_BIN)?;
+    fs::create_dir_all(folder).map_err(|e| format!("Its folder could not be made again: {}", describe(e)))?;
+    // Without flags this neither replaces nor copies, so it happens completely or not at all.
+    unsafe { MoveFileExW(PCWSTR(wide(&binned.stored).as_ptr()), PCWSTR(wide(original).as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|_| describe(io::Error::last_os_error()))?;
+    // Only the note about it is left, which Windows ignores without its twin.
+    let _ = fs::remove_file(info);
     Ok(())
+}
+
+/// After how many days Storage Sense clears the Recycle Bin, or `None` when Windows has no schedule for it.
+pub fn bin_days() -> Option<u32> {
+    const POLICY: &str = r"Software\Policies\Microsoft\Windows\StorageSense";
+    const CHOICE: &str = r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy";
+    let policy = |name| registry_number(HKEY_LOCAL_MACHINE, POLICY, name);
+    let choice = |name| registry_number(HKEY_CURRENT_USER, CHOICE, name);
+    let days = || choice("256").filter(|_| choice("08") == Some(1));
+    bin_schedule(
+        policy("AllowStorageSenseGlobal").or_else(|| choice("01")),
+        policy("ConfigStorageSenseGlobalCadence").or_else(|| choice("2048")),
+        policy("ConfigStorageSenseRecycleBinCleanupThreshold").or_else(days),
+    )
+}
+
+/// Without a regular run (`cadence` 0 waits for a full drive) nothing can be said about the time.
+fn bin_schedule(on: Option<u32>, cadence: Option<u32>, days: Option<u32>) -> Option<u32> {
+    days.filter(|&days| days > 0 && on == Some(1) && cadence.is_some_and(|every| every > 0))
 }
 
 fn registry_number(root: HKEY, key: &str, value: &str) -> Option<u32> {
@@ -1037,6 +1134,69 @@ mod tests {
             assert_eq!(removed.failed, []);
             assert_eq!(removed.done, [file.clone(), folder.clone()]);
             assert!(gone(&file) && gone(&folder));
+        }
+    }
+
+    #[test]
+    fn restores_from_the_bin() {
+        let dir = TestDir::new();
+        let file = dir.file(r"loft_test_sub\note.txt", b"hello");
+        dir.file(r"loft_test_tree\inner\a.txt", b"a");
+        let tree = dir.path("loft_test_tree");
+        let removed = remove(&[seen(&file), seen(&tree)], Removal::Recycle, 0).unwrap();
+        assert_eq!(removed.failed, []);
+        let bin: Vec<Binned> = removed.bin.into_iter().map(|b| b.expect("a place in the bin")).collect();
+        assert!(bin.iter().all(in_bin));
+
+        // Its place is taken: nothing is replaced, and it stays in the bin.
+        fs::write(&file, "newer").unwrap();
+        assert!(restore(&bin[0]).unwrap_err().contains("already"));
+        assert!(in_bin(&bin[0]) && fs::read(&file).unwrap() == b"newer");
+        // The folder it was in is gone as well.
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        for binned in &bin {
+            restore(binned).unwrap();
+            assert!(!in_bin(binned));
+            assert_eq!(restore(binned), Err(NOT_IN_BIN.to_string()));
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"hello");
+        assert_eq!(fs::read(tree.join(r"inner\a.txt")).unwrap(), b"a");
+
+        let removed = remove(&[seen(&file)], Removal::Permanent, 0).unwrap();
+        assert_eq!(removed.bin, [None]);
+    }
+
+    #[test]
+    fn restores_only_what_the_bin_recorded() {
+        let dir = TestDir::new();
+        let file = dir.file("loft_test_real.txt", b"1");
+        let binned = remove(&[seen(&file)], Removal::Recycle, 0).unwrap().bin.remove(0).unwrap();
+        let elsewhere = Binned { original: dir.path("other.txt").into(), ..binned.clone() };
+        let outside = dir.file(r"$Recycle.Bin\S-1\$Rabc.txt", b"1");
+        let forged = Binned { stored: outside.clone().into(), ..binned.clone() };
+        let plain = Binned { stored: dir.file("plain.txt", b"1").into(), ..binned.clone() };
+        for bad in [&elsewhere, &forged, &plain] {
+            assert_eq!(restore(bad), Err(NOT_IN_BIN.to_string()));
+        }
+        assert!(outside.exists() && gone(&dir.path("other.txt")));
+        restore(&binned).unwrap();
+        for info in [&b""[..], &[2, 0, 0, 0, 0, 0, 0, 0], &[0xFF; 40]] {
+            assert_eq!(recorded_path(info), None);
+        }
+    }
+
+    #[test]
+    fn only_a_running_schedule_counts() {
+        assert_eq!(bin_schedule(Some(1), Some(7), Some(30)), Some(30));
+        for (on, cadence, days) in [
+            (Some(0), Some(7), Some(30)),
+            (None, Some(7), Some(30)),
+            (Some(1), Some(0), Some(30)),
+            (Some(1), None, Some(30)),
+            (Some(1), Some(7), Some(0)),
+            (Some(1), Some(7), None),
+        ] {
+            assert_eq!(bin_schedule(on, cadence, days), None);
         }
     }
 

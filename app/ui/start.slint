@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Ease } from "theme.slint";
-import { DriveKind, Drive } from "data.slint";
+import { DriveKind, Drive, Page } from "data.slint";
 import { App } from "state.slint";
 import { Icon, Label, Button, Appear, Pressable, Face, Empty, Headline } from "widgets.slint";
 
@@ -86,11 +86,13 @@ export component StartView inherits Appear {
                 alignment: center;
                 spacing: 10px;
                 Button { text: "Choose a folder"; clicked => { App.scan-folder(); } }
-                if !App.elevated: Button { text: "Turn on fast scan"; clicked => { App.fast-scan(); } }
+                Button { text: "Recently Deleted"; clicked => { App.show(Page.deleted); } }
+                if !App.elevated && !App.always-fast: Button { text: "Turn on fast scan"; clicked => { App.fast-scan(); } }
             }
             if !App.elevated: Rectangle { height: 12px; }
             if !App.elevated: Label {
-                text: "Much faster on NTFS drives. Windows asks for administrator rights.";
+                text: App.always-fast ? "Fast scan is on. Windows asks for administrator rights when you pick an NTFS drive."
+                    : "Much faster on NTFS drives. Windows asks for administrator rights.";
                 color: Theme.soft;
                 font-size: Theme.small;
                 horizontal-alignment: center;

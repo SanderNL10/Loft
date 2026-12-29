@@ -1,8 +1,8 @@
 //! Selection, and everything that must be checked before something is removed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use loft_core::export;
 use loft_core::index::{Index, NodeId, ROOT, flags};
 use loft_core::known::{self, Verdict};
 use loft_core::ops::{self, Expect, Removal};
+use loft_core::recent::{Batch, Item};
 use slint::platform::Key;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -118,8 +119,12 @@ pub struct DialogText {
 
 pub struct RemovalPlan {
     pub how: Removal,
-    pub ids: Vec<NodeId>,
+    /// `None` for what is newer than the scan.
+    pub ids: Vec<Option<NodeId>>,
     pub items: Vec<Expect>,
+    /// What Recently Deleted calls it, and the folder it is in.
+    pub name: String,
+    pub place: String,
     pub dialog: DialogText,
 }
 
@@ -223,20 +228,71 @@ pub fn plan_removal(index: &Index, ids: Vec<NodeId>, how: Removal) -> Result<Rem
     if items.is_empty() {
         return Err("Nothing is selected".into());
     }
-    let mut actual = how;
+    let actual = possible(&items, how)?;
+    let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+    let dialog = removal_text(index, &ids, &paths, actual, actual != how);
+    let name = match &ids[..] {
+        [id] => index.name(*id),
+        _ => format::plural(ids.len() as u64, "item"),
+    };
+    let place = paths[0].parent().map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+    Ok(RemovalPlan { how: actual, ids: ids.into_iter().map(Some).collect(), items, name, place, dialog })
+}
+
+/// Everything that is in the folder right now, but not the folder itself. Belongs on a worker.
+pub fn plan_contents(index: &Index, folder: NodeId, how: Removal) -> Result<RemovalPlan, String> {
+    let itself = expect(index, folder)?;
+    if !itself.is_dir || index.has(folder, flags::LINK) {
+        return Err("This is not a folder".into());
+    }
+    let unreadable = |e: std::io::Error| format!("The folder could not be read: {e}");
+    let known: HashMap<_, _> = index.children(folder).iter().map(|&id| (index.os_name(id), id)).collect();
+    let (mut ids, mut items) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(&itself.path).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let path = entry.path();
+        if let Some(reason) = ops::blocked_reason(&path) {
+            return Err(format!("“{}” cannot be deleted. {reason}", entry.file_name().to_string_lossy()));
+        }
+        // Not from the listing, which can be behind for files with several names.
+        let meta = fs::symlink_metadata(&path).map_err(unreadable)?;
+        ids.push(known.get(entry.file_name().as_os_str()).copied());
+        items.push(Expect {
+            path,
+            root: itself.root.clone(),
+            is_dir: meta.file_attributes() & 0x10 != 0,
+            size: meta.len(),
+            modified: meta.last_write_time() as i64,
+        });
+    }
+    if items.is_empty() {
+        return Err("This folder is already empty".into());
+    }
+    let actual = possible(&items, how)?;
+    let mut dialog = removal_text(index, &[folder], std::slice::from_ref(&itself.path), actual, actual != how);
+    let name = index.name(folder);
+    dialog.title = match actual {
+        Removal::Recycle => format!("Move everything in “{name}” to the Recycle Bin?"),
+        Removal::Permanent => format!("Delete everything in “{name}” permanently?"),
+    };
+    dialog.text += " The folder itself stays.";
+    let place = itself.path.to_string_lossy().into_owned();
+    Ok(RemovalPlan { how: actual, ids, items, name: format!("Contents of {name}"), place, dialog })
+}
+
+/// The Recycle Bin if it can take all of these, else for good.
+fn possible(items: &[Expect], how: Removal) -> Result<Removal, String> {
     if how == Removal::Recycle {
         let mut taken = 0;
         let refused = items.iter().filter(|i| !ops::can_recycle(&i.path, &mut taken)).count();
         if refused == items.len() {
-            actual = Removal::Permanent;
+            return Ok(Removal::Permanent);
         } else if refused > 0 {
             // Offering to delete all of them would destroy what could have been recycled.
             return Err("The Recycle Bin cannot take all of these together. Select fewer at a time.".into());
         }
     }
-    let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
-    let dialog = removal_text(index, &ids, &paths, actual, actual != how);
-    Ok(RemovalPlan { how: actual, ids, items, dialog })
+    Ok(how)
 }
 
 /// What the open dialog will do.
@@ -257,6 +313,11 @@ impl State {
         match action {
             Action::Recycle => self.remove_selected(Removal::Recycle),
             Action::Delete => self.remove_selected(Removal::Permanent),
+            Action::DeleteContents => {
+                if let Some(id) = single.filter(|&id| index.is_folder(id)) {
+                    self.ask(move |index| plan_contents(index, id, Removal::Recycle));
+                }
+            }
             Action::Rescan => self.rescan(),
             Action::Zoom => {
                 if let Some(id) = single.filter(|&id| index.is_folder(id)) {
@@ -328,6 +389,16 @@ impl State {
 
     /// Checks on a worker, then asks. `kept` are duplicate copies that must still exist.
     pub fn ask_removal(&mut self, ids: Vec<NodeId>, how: Removal, kept: Vec<NodeId>) {
+        self.ask(move |index| {
+            if kept.iter().all(|&id| lists::still_there(index, id)) {
+                plan_removal(index, ids, how)
+            } else {
+                Err("A copy that would stay has changed. Find duplicates again.".into())
+            }
+        });
+    }
+
+    fn ask(&mut self, plan: impl FnOnce(&Index) -> Result<RemovalPlan, String> + Send + 'static) {
         let Some(index) = self.index.clone() else { return };
         if self.removing {
             return self.toast("Still removing. Try again in a moment.");
@@ -344,11 +415,7 @@ impl State {
             });
         });
         std::thread::spawn(move || {
-            let plan = if kept.iter().all(|&id| lists::still_there(&index, id)) {
-                win::with_com(|| plan_removal(&index, ids, how))
-            } else {
-                Err("A copy that would stay has changed. Find duplicates again.".into())
-            };
+            let plan = win::with_com(|| plan(&index));
             drop(index);
             ui(move |s| {
                 if generation != s.dialog_gen || epoch != s.epoch {
@@ -403,43 +470,49 @@ impl State {
             Ok(removed) => removed,
             Err(why) => return self.fail(&why),
         };
-        let done: HashSet<&PathBuf> = removed.done.iter().collect();
-        let gone: Vec<NodeId> =
-            plan.ids.iter().zip(&plan.items).filter(|(_, item)| done.contains(&item.path)).map(|(&id, _)| id).collect();
-        let same_scan = scan_id == self.scan_id;
-        if let Some((_, why)) = removed.failed.first() {
-            let message = match removed.failed.len() {
-                1 => why.clone(),
-                n => format!("{} were not removed: {why}", format::plural(n as u64, "item")),
-            };
-            self.fail(&message);
-        } else if !removed.done.is_empty() {
-            sound::play(Sound::Success);
-            let amount = match self.index.as_ref().filter(|_| same_scan) {
-                Some(index) => format::size(gone.iter().fold(0, |sum, &id| index.on_disk(id).saturating_add(sum))),
-                None => format::plural(removed.done.len() as u64, "item"),
-            };
-            self.toast(&match plan.how {
-                Removal::Recycle => format!("Moved {amount} to the Recycle Bin. Empty it to free the space."),
-                Removal::Permanent => format!("Deleted {amount}"),
-            });
+        let index = self.index.as_ref().filter(|_| scan_id == self.scan_id);
+        let planned: HashMap<&PathBuf, (Option<NodeId>, u64)> =
+            plan.ids.iter().zip(&plan.items).map(|(&id, item)| (&item.path, (id, item.size))).collect();
+        let (mut gone, mut items, mut nodes) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, bin) in removed.done.iter().zip(removed.bin) {
+            let (id, size) = planned.get(path).copied().unwrap_or_default();
+            let id = id.filter(|_| index.is_some());
+            gone.extend(id);
+            if let (Some(id), Some(bin)) = (id, &bin) {
+                nodes.push((bin.original.clone(), id));
+            }
+            items.push(Item { size: id.zip(index).map_or(size, |(id, index)| index.on_disk(id)), bin });
         }
-        if !same_scan || gone.is_empty() {
+        let lost = items.iter().filter(|i| i.bin.is_none()).count();
+        let mut message = match (removed.failed.first(), removed.failed.len()) {
+            (None, _) => String::new(),
+            (Some((_, why)), 1) => why.clone(),
+            (Some((_, why)), n) => format!("{} were not removed: {why}", format::plural(n as u64, "item")),
+        };
+        if items.is_empty() {
+            return self.fail(&message);
+        }
+        let batch = Batch::new(plan.name, plan.place, items);
+        let (id, recycled, amount) = (batch.id, batch.recycled(), format::size(batch.size()));
+        self.recent_nodes.insert(id, (scan_id, nodes));
+        let unsaved = self.change_recent(|list| list.insert(0, batch));
+        if message.is_empty() {
+            message = match plan.how {
+                Removal::Recycle if lost > 0 => {
+                    format!("Windows deleted {} for good instead of using the Recycle Bin.", format::plural(lost as u64, "item"))
+                }
+                Removal::Recycle => format!("Moved {amount} to the Recycle Bin. Empty it to free the space."),
+                Removal::Permanent => format!("Deleted {amount}. This cannot be undone."),
+            };
+        }
+        let trouble = !removed.failed.is_empty() || unsaved.is_some() || plan.how == Removal::Recycle && lost > 0;
+        sound::play(if trouble { Sound::Alert } else { Sound::Success });
+        self.toast_undo(&unsaved.unwrap_or(message), id, recycled);
+        if gone.is_empty() {
             return;
         }
         let row = self.app().get_focus_row();
-        self.cancel_files();
-        self.tree.release();
-        self.files.release();
-        let Some(shared) = &mut self.index else { return };
-        // Copies only if a worker that was just told to stop still holds it.
-        let index = Arc::make_mut(shared);
-        for id in gone {
-            index.remove(id);
-        }
-        self.tree.put_back(shared.clone());
-        self.index_changed();
-        self.load_volumes();
+        self.edit_index(|index| gone.into_iter().for_each(|id| index.remove(id)));
         // The keyboard goes on from the entry that took the place of the removed one.
         let next = match self.view() {
             View::Tree => self.tree.item(row.clamp(0, self.tree.len().saturating_sub(1) as i32) as usize).map(|i| i.id),
@@ -449,6 +522,19 @@ impl State {
             self.selection.borrow_mut().focus = next;
             self.refresh_focus();
         }
+    }
+
+    /// Changes the scan result in place.
+    pub fn edit_index(&mut self, change: impl FnOnce(&mut Index)) {
+        self.cancel_files();
+        self.tree.release();
+        self.files.release();
+        let Some(shared) = &mut self.index else { return };
+        // Copies only if a worker that was just told to stop still holds it.
+        change(Arc::make_mut(shared));
+        self.tree.put_back(shared.clone());
+        self.index_changed();
+        self.load_volumes();
     }
 
     /// What can be done with the selection, for the menu.
@@ -477,6 +563,9 @@ impl State {
         }
         if app.get_selection_locked().is_empty() {
             items.push(MenuItem { gap: true, ..item("Move to Recycle Bin", "Del", Action::Recycle) });
+            if folder {
+                items.push(item("Delete Contents", "", Action::DeleteContents));
+            }
             items.push(MenuItem { danger: true, ..item("Delete permanently", "Shift+Del", Action::Delete) });
         }
         items
@@ -643,6 +732,36 @@ mod tests {
         assert_eq!(top_level(&index, &HashSet::from([x, a, b])), [b, a]);
         assert_eq!(title(&index, &[a, b]), "2 items, 450 bytes");
         assert_eq!(title(&index, &[b]), "b");
+    }
+
+    #[test]
+    fn delete_contents_keeps_the_folder() {
+        use loft_core::index::{IndexBuilder, Meta};
+        let root = std::env::temp_dir().join(format!("loft_contents_{}", std::process::id()));
+        let folder = root.join("keep me");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("known.txt"), b"1").unwrap();
+        fs::write(folder.join(r"sub\inner.txt"), b"1").unwrap();
+        fs::write(root.join("beside.txt"), b"1").unwrap();
+        let mut b = IndexBuilder::new(root.clone());
+        let meta = |flags| Meta { flags, ..Meta::default() };
+        let id = b.add(ROOT, "keep me".as_ref(), meta(flags::FOLDER));
+        let known = b.add(id, "known.txt".as_ref(), meta(0));
+        let beside = b.add(ROOT, "beside.txt".as_ref(), meta(0));
+        let index = b.finish();
+        assert!(plan_contents(&index, beside, Removal::Permanent).is_err(), "only for folders");
+
+        let plan = plan_contents(&index, id, Removal::Permanent).unwrap();
+        // The scan did not know "sub" yet.
+        assert_eq!((plan.items.len(), plan.ids.iter().flatten().collect::<Vec<_>>()), (2, vec![&known]));
+        assert!(plan.items.iter().all(|i| i.path.parent() == Some(&folder)));
+        assert_eq!(plan.name, "Contents of keep me");
+        assert!(plan.dialog.title.contains("everything in") && plan.dialog.text.ends_with("The folder itself stays."));
+        let removed = ops::remove(&plan.items, plan.how, 0).unwrap();
+        assert_eq!((removed.done.len(), removed.failed.len()), (2, 0));
+        assert!(folder.is_dir() && fs::read_dir(&folder).unwrap().next().is_none() && root.join("beside.txt").exists());
+        assert_eq!(plan_contents(&index, id, Removal::Recycle).err().unwrap(), "This folder is already empty");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

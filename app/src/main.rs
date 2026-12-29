@@ -6,8 +6,10 @@ mod actions;
 mod extras;
 mod format;
 mod icons;
+mod install;
 mod lists;
 mod map;
+mod recent;
 mod shelf;
 mod shot;
 mod sound;
@@ -61,6 +63,9 @@ fn main() {
     if updater::handle_update_cli_args() {
         return;
     }
+    if std::env::args_os().any(|a| a == "--uninstall") {
+        return install::uninstall();
+    }
     let args = Args::parse(std::env::args_os().skip(1));
     if args.shot.is_some() {
         win::attach_console();
@@ -106,12 +111,17 @@ fn run(window: MainWindow, args: Args) -> Result<(), slint::PlatformError> {
     app.set_on_disk(settings.on_disk);
     app.set_always_fast(settings.always_fast);
     app.set_check_updates(settings.check_updates);
+    app.set_keep_deleted(settings.keep_deleted as i32);
     app.set_effects(settings.effects);
     app.set_sounds(settings.sounds);
     app.set_version(updater::CURRENT_VERSION.into());
     app.set_update_text("Check for a newer version.".into());
     state.show_changes(&updater::current_version_changelog());
     state.load_volumes();
+    if !shooting {
+        state.load_recent();
+        install::register();
+    }
     if settings.check_updates {
         state.check_updates(false);
     }
@@ -130,7 +140,10 @@ fn run(window: MainWindow, args: Args) -> Result<(), slint::PlatformError> {
 
     let watch = Timer::default();
     watch.start(TimerMode::Repeated, Duration::from_millis(1500), || {
-        with(|s| s.watch_drives());
+        with(|s| {
+            s.watch_drives();
+            s.watch_recent();
+        });
     });
 
     let result = window.run();
@@ -191,6 +204,9 @@ fn wire(window: &MainWindow) {
     on!(on_open_bin, |_s| loft_core::cleanup::open_recycle_bin());
     app.on_menu(|| ModelRc::new(VecModel::from(with(|s| s.menu()).unwrap_or_default())));
     on!(on_act, |s, action| s.act(action));
+    on!(on_undo, |s| s.undo());
+    on!(on_restore_deleted, |s, row| s.restore_row(row.max(0) as usize));
+    on!(on_set_keep_deleted, |s, hours| s.set_keep_deleted(hours.max(1) as u32));
     on!(on_dialog_done, |s, accepted| s.dialog_done(accepted));
     on!(on_set_on_disk, |s, on| s.set_on_disk(on));
     on!(on_set_always_fast, |s, on| s.set_always_fast(on));

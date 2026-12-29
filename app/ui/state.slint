@@ -1,4 +1,4 @@
-import { Page, Drive, Row, ShelfBox, FileRow, TypeRow, DupeRow, GrownRow, SpareRow, MenuItem, PlaceRow, Crumb, Label, Area, Change, Action, SortBy } from "data.slint";
+import { Page, Drive, Row, ShelfBox, FileRow, TypeRow, DupeRow, GrownRow, SpareRow, DeletedRow, MenuItem, PlaceRow, Crumb, Label, Area, Change, Action, SortBy } from "data.slint";
 
 // The only link between the interface and the Rust code.
 export global App {
@@ -134,6 +134,16 @@ export global App {
     callback dialog-done(bool);
 
     in property <string> toast;
+    in property <int> toast-undo; // 0 no button, 1 undo, 2 cannot be undone
+    callback undo;
+
+    in property <[DeletedRow]> deleted;
+    // What Windows does with the Recycle Bin by itself.
+    in property <string> deleted-note;
+    callback restore-deleted(int);
+    // Hours that something stays in the list.
+    in property <int> keep-deleted;
+    callback set-keep-deleted(int);
 
     in property <bool> on-disk;
     in property <bool> always-fast;

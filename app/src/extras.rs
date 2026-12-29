@@ -134,6 +134,13 @@ impl State {
         self.save_settings();
     }
 
+    pub fn set_keep_deleted(&mut self, hours: u32) {
+        self.settings.keep_deleted = hours;
+        self.app().set_keep_deleted(hours as i32);
+        self.save_settings();
+        self.prune_recent();
+    }
+
     pub fn set_effects(&mut self, on: bool) {
         self.settings.effects = on;
         self.app().set_effects(on);
@@ -180,7 +187,8 @@ impl State {
             // From a result: the same folder again, now with the rights to see all of it.
             self.root.clone()
         } else {
-            self.root.ancestors().last().map(PathBuf::from).unwrap_or_default()
+            let top = self.root.ancestors().last().filter(|top| self.rights_help(top));
+            top.map_or_else(|| PathBuf::from(system + "\\"), PathBuf::from)
         };
         self.restart_elevated(drive, false);
     }

@@ -1,6 +1,6 @@
-export enum Page { start, folders, map, largest, duplicates, cleanup, settings }
+export enum Page { start, folders, map, largest, duplicates, cleanup, settings, deleted }
 export enum DriveKind { fixed, removable, network, optical }
-export enum Action { open, reveal, terminal, copy-path, properties, recycle, delete, zoom, rescan, export }
+export enum Action { open, reveal, terminal, copy-path, properties, recycle, delete, delete-contents, zoom, rescan, export }
 export enum SortBy { name, share, size, items, modified }
 
 export struct Drive {
@@ -87,6 +87,9 @@ export struct PlaceRow {
 
 // Something on the drive that can usually go.
 export struct SpareRow { id: int, name: string, detail: string, size: string, icon: image }
+
+// Something this app deleted. `ready` when the Recycle Bin can give it back.
+export struct DeletedRow { name: string, place: string, size: string, status: string, ready: bool }
 
 // `gap` puts a line above it.
 export struct MenuItem { text: string, keys: string, action: Action, danger: bool, gap: bool }
