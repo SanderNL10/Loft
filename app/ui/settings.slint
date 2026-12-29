@@ -1,0 +1,164 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { App } from "state.slint";
+import { Label, Bar, Button, Toggle, Appear } from "widgets.slint";
+
+component Setting inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> on;
+    callback changed-to(bool);
+    height: 64px;
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Label { text: root.title; font-size: 15px; font-weight: 600; }
+            Label { text: root.text; color: Theme.soft; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Toggle { label: root.title; on: root.on; clicked => { root.changed-to(!root.on); App.tap(); } }
+        }
+    }
+}
+
+component Line inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+component Changes inherits VerticalLayout {
+    spacing: 10px;
+    if App.changes.length > 0: Label {
+        text: App.update-state >= 3 && App.update-state <= 5 ? "What the update brings" : "New in this version";
+        font-size: 15px;
+        font-weight: 600;
+    }
+    for change in App.changes: HorizontalLayout {
+        spacing: 14px;
+        Text { text: change.kind; color: Theme.text; font-size: Theme.body; font-weight: 600; width: 104px; wrap: word-wrap; }
+        Text { text: change.text; color: Theme.text; font-size: Theme.body; wrap: word-wrap; horizontal-stretch: 1; }
+    }
+}
+
+export component SettingsView inherits Appear {
+    property <bool> wide: root.width >= 1020px;
+    ScrollView {
+        content-width: self.visible-width;
+        HorizontalLayout {
+            alignment: start;
+            VerticalLayout {
+                width: root.wide ? 580px : min(760px, root.width);
+                alignment: start;
+                padding-left: Theme.side;
+                padding-right: Theme.side;
+                padding-bottom: 32px;
+                Setting {
+                    title: "Show size on disk";
+                    text: "The space a file really takes. Turn off to show file sizes.";
+                    on: App.on-disk;
+                    changed-to(value) => { App.set-on-disk(value); }
+                }
+                Line { }
+                Setting {
+                    title: "Always use fast scan";
+                    text: "Windows asks for administrator rights when Loft starts a scan.";
+                    on: App.always-fast;
+                    changed-to(value) => { App.set-always-fast(value); }
+                }
+                Line { }
+                Setting {
+                    title: "Effects";
+                    text: "Animations when you open, zoom and switch pages.";
+                    on: App.effects;
+                    changed-to(value) => { App.set-effects(value); }
+                }
+                Line { }
+                Setting {
+                    title: "Sounds";
+                    text: "Short sounds when a scan is done, or when Loft asks something.";
+                    on: App.sounds;
+                    changed-to(value) => { App.set-sounds(value); }
+                }
+                Line { }
+                Setting {
+                    title: "Check for updates at startup";
+                    text: "Asks SourceForge for the newest version. Nothing installs by itself.";
+                    on: App.check-updates;
+                    changed-to(value) => { App.set-check-updates(value); }
+                }
+                Line { }
+                Rectangle { height: 22px; }
+                HorizontalLayout {
+                    spacing: 16px;
+                    VerticalLayout { alignment: center; Image { source: @image-url("../assets/icon.svg"); width: 52px; height: 52px; } }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+                        Label { text: "Loft " + App.version; font-size: 17px; font-weight: 700; }
+                        Label { text: App.update-text; color: App.update-state == 6 ? Theme.danger : Theme.soft; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: App.update-state == 3 ? "Update" : App.update-state == 5 ? "Restart" : "Check for updates";
+                            primary: App.update-state == 3 || App.update-state == 5;
+                            enabled: App.update-state != 1 && App.update-state != 4;
+                            clicked => { App.update-action(); }
+                        }
+                    }
+                }
+                if App.update-state == 4: VerticalLayout { padding-top: 14px; Bar { value: App.update-progress; } }
+                Rectangle { height: 24px; }
+                Rectangle {
+                    border-radius: 18px;
+                    background: Theme.raised;
+                    HorizontalLayout {
+                        padding: 18px;
+                        spacing: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 46px;
+                                height: 46px;
+                                border-radius: 13px;
+                                clip: true;
+                                Image { source: @image-url("../assets/kite_logo.png"); width: 100%; height: 100%; image-fit: cover; }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Label { text: "Kite Software on Discord"; font-size: 15px; font-weight: 600; }
+                            Label { text: "News, help and your ideas."; color: Theme.soft; }
+                        }
+                        VerticalLayout { alignment: center; Button { text: "Join Discord"; primary: true; clicked => { App.open-link("discord"); } } }
+                    }
+                }
+                Rectangle { height: 14px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button { text: "SourceForge page"; clicked => { App.open-link("sourceforge"); } }
+                    Button { text: "GitHub"; clicked => { App.open-link("github"); } }
+                }
+                if !root.wide: Rectangle { height: 26px; }
+                if !root.wide: Changes { }
+            }
+            if root.wide: VerticalLayout {
+                width: root.width - 580px;
+                alignment: start;
+                padding-left: 28px;
+                padding-right: Theme.side;
+                padding-top: 14px;
+                padding-bottom: 32px;
+                Changes { }
+            }
+        }
+    }
+}

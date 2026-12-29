@@ -1,0 +1,159 @@
+import { Theme } from "theme.slint";
+import { Label as Tag, Area } from "data.slint";
+import { App } from "state.slint";
+import { Label, Appear } from "widgets.slint";
+import { SidePanel } from "folders.slint";
+
+export component MapView inherits Appear {
+    callback menu(length, length);
+
+    // Zoom progress from 0 to 1. The layout and picture never change while it runs,
+    // so each frame only moves two finished images.
+    property <duration> started: -10s;
+    property <bool> moving;
+    property <float> linear: moving ? clamp((animation-tick() - started) / 340ms, 0, 1) : 1;
+    property <float> t: 1 - pow(1 - linear, 4);
+    property <int> turn: App.map-turn;
+    property <int> menu-turn: App.menu-turn;
+    changed menu-turn => {
+        if (App.map-selected.w > 0px) {
+            root.menu(inner.absolute-position.x + App.map-selected.x + 20px, inner.absolute-position.y + App.map-selected.y + 20px);
+        }
+    }
+    changed turn => {
+        if (Theme.motion) {
+            started = animation-tick();
+            moving = true;
+            stop.running = true;
+        }
+    }
+    stop := Timer {
+        interval: 360ms;
+        running: false;
+        triggered => {
+            root.moving = false;
+            self.running = false;
+        }
+    }
+
+    stage := Rectangle {
+        property <bool> side: root.width >= 1020px;
+        x: Theme.side;
+        width: parent.width - 2 * Theme.side - (self.side ? 236px : 0px);
+        height: parent.height - 18px;
+
+        inner := Rectangle {
+            width: parent.width;
+            height: parent.height;
+            clip: true;
+            changed width => { App.map-resized(self.width, self.height); }
+            changed height => { App.map-resized(self.width, self.height); }
+            init => { App.map-resized(self.width, self.height); }
+
+            property <Area> spot: App.map-from;
+            // The whole picture enlarged so that `spot` fills the view.
+            property <float> grow-x: self.width / max(1px, spot.w);
+            property <float> grow-y: self.height / max(1px, spot.h);
+            property <Area> full: { x: 0px, y: 0px, w: self.width, h: self.height };
+            property <Area> big: { x: -spot.x * grow-x, y: -spot.y * grow-y, w: self.width * grow-x, h: self.height * grow-y };
+
+            property <Area> old-to: App.map-inward ? big : spot;
+            property <Area> new-from: App.map-inward ? spot : big;
+
+            if root.moving: Image {
+                source: App.map-previous;
+                image-fit: fill;
+                x: inner.old-to.x * root.t;
+                y: inner.old-to.y * root.t;
+                width: inner.width + (inner.old-to.w - inner.width) * root.t;
+                height: inner.height + (inner.old-to.h - inner.height) * root.t;
+                opacity: 1 - root.t;
+            }
+            Image {
+                source: App.map-image;
+                image-fit: fill;
+                x: inner.new-from.x * (1 - root.t);
+                y: inner.new-from.y * (1 - root.t);
+                width: inner.width + (inner.new-from.w - inner.width) * (1 - root.t);
+                height: inner.height + (inner.new-from.h - inner.height) * (1 - root.t);
+                opacity: root.moving ? min(1, root.linear * 2.5) : 1;
+            }
+
+            Rectangle {
+                opacity: root.moving ? 0 : 1;
+                animate opacity { duration: root.moving ? 0ms : Theme.quick; }
+                for tag in App.map-labels: Rectangle {
+                    x: tag.x;
+                    y: tag.y;
+                    width: tag.w;
+                    height: tag.h;
+                    clip: true;
+                    VerticalLayout {
+                        alignment: start;
+                        padding: 8px;
+                        Label { text: tag.name; color: tag.dim ? #a4a4a9 : #1f1f21; font-weight: 600; font-size: Theme.small; }
+                        if tag.h > 44px: Label { text: tag.size; color: tag.dim ? #a4a4a9 : #1f1f21; font-size: Theme.small; }
+                    }
+                }
+                if App.map-selected.w > 0px: Rectangle {
+                    x: App.map-selected.x - 1px;
+                    y: App.map-selected.y - 1px;
+                    width: App.map-selected.w + 2px;
+                    height: App.map-selected.h + 2px;
+                    border-radius: 5px;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                }
+                if App.map-hover.w > 0px && touch.has-hover: Rectangle {
+                    x: App.map-hover.x;
+                    y: App.map-hover.y;
+                    width: App.map-hover.w;
+                    height: App.map-hover.h;
+                    border-radius: 4px;
+                    background: #ffffff38;
+                }
+            }
+
+            touch := TouchArea {
+                enabled: !root.moving;
+                moved => { App.map-moved(self.mouse-x, self.mouse-y); }
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.move) {
+                        App.map-moved(self.mouse-x, self.mouse-y);
+                    } else if (event.kind == PointerEventKind.down) {
+                        App.map-clicked(self.mouse-x, self.mouse-y);
+                        if (event.button == PointerEventButton.right) {
+                            root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        } else if (event.button == PointerEventButton.back) {
+                            App.go-up();
+                        }
+                    }
+                }
+                double-clicked => { App.map-zoomed(self.mouse-x, self.mouse-y); }
+                changed has-hover => { if (!self.has-hover) { App.map-left(); } }
+            }
+
+            if touch.has-hover && App.map-hover-name != "" && !root.moving: tip := Rectangle {
+                x: clamp(touch.mouse-x + 14px, 0px, max(0px, inner.width - self.width));
+                y: touch.mouse-y + 22px + self.height > inner.height ? touch.mouse-y - self.height - 10px : touch.mouse-y + 22px;
+                width: min(420px, words.preferred-width);
+                height: words.preferred-height;
+                border-radius: 12px;
+                background: #131314f2;
+                words := VerticalLayout {
+                    width: 100%;
+                    padding: 11px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 2px;
+                    Label { text: App.map-hover-name; font-weight: 600; }
+                    Label { text: App.map-hover-size; }
+                }
+            }
+        }
+    }
+    if stage.side: SidePanel {
+        x: parent.width - self.width - Theme.side + 10px;
+        height: parent.height;
+    }
+}

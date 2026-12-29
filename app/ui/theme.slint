@@ -1,0 +1,33 @@
+export global Theme {
+    out property <color> window: #212122;
+    out property <color> raised: #2d2d2f;
+    out property <color> sheet: #333336;
+    out property <color> hover: #ffffff0d;
+    out property <color> selected: #434347;
+    out property <color> line: #3a3a3d;
+    out property <color> text: #f2f2f3;
+    out property <color> soft: #c4c4c8;
+    out property <color> accent: #f2f2f3;
+    out property <color> on-accent: #212122;
+    out property <color> danger: #ff8474;
+    out property <color> focus: #ffffff99;
+
+    out property <length> radius: 9px;
+    out property <length> body: 13.5px;
+    out property <length> small: 12.5px;
+    // Space left and right of every page. Grows on very wide windows, so rows stay readable.
+    in-out property <length> side: 28px;
+    // Room for more than the essentials in the side panel.
+    in-out property <bool> tall: true;
+    // A question is open, so nothing behind it takes the keyboard.
+    in-out property <bool> modal;
+
+    // Off when Windows is set to show no animations.
+    in property <bool> motion: true;
+    out property <duration> quick: motion ? 120ms : 0ms;
+    out property <duration> smooth: motion ? 260ms : 0ms;
+}
+
+export global Ease {
+    out property <easing> glide: cubic-bezier(0.32, 0.72, 0, 1);
+}

@@ -1,0 +1,384 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, Ease } from "theme.slint";
+import { Row, TypeRow, GrownRow, SortBy, ShelfBox, Part, Action } from "data.slint";
+import { App } from "state.slint";
+import { IconButton, HeaderCell, Button, Label, Picture, Pressable, Appear, Empty } from "widgets.slint";
+
+global Columns {
+    out property <length> bar: 112px;
+    out property <length> mix: 162px;
+    out property <length> size: 80px;
+    out property <length> items: 76px;
+    out property <length> modified: 92px;
+    out property <length> more: 28px;
+    out property <length> gap: 14px;
+    out property <length> row: 40px;
+}
+
+// The shown folder as boxes on a shelf. A click opens a box over the whole shelf.
+export component Shelf inherits Rectangle {
+    out property <string> hovered-text;
+    property <duration> started: -10s;
+    property <bool> moving;
+    property <float> linear: moving ? clamp((animation-tick() - started) / 340ms, 0, 1) : 1;
+    property <float> t: 1 - pow(1 - linear, 4);
+    property <int> turn: App.shelf-turn;
+    changed turn => {
+        if (Theme.motion) {
+            started = animation-tick();
+            moving = true;
+            stop.running = true;
+        }
+    }
+    stop := Timer {
+        interval: 360ms;
+        running: false;
+        triggered => {
+            root.moving = false;
+            self.running = false;
+        }
+    }
+    height: 72px;
+    accessible-role: list;
+    accessible-label: "Biggest folders and files";
+    Rectangle {
+        height: 66px;
+        y: 0;
+        clip: true;
+        for box in App.shelf: Pressable {
+            property <float> from-x: App.shelf-from-x + box.x * App.shelf-from-w;
+            property <float> from-w: box.w * App.shelf-from-w;
+            x: parent.width * (self.from-x + (box.x - self.from-x) * root.t);
+            width: max(1px, parent.width * (self.from-w + (box.w - self.from-w) * root.t) - (box.x + box.w > 0.999 ? 0px : 3px));
+            height: parent.height;
+            border-radius: min(8px, self.width / 2);
+            background: self.hovered && box.id >= 0 ? box.color.brighter(14%) : box.color;
+            clip: true;
+            enabled: !root.moving;
+            // A last sliver says nothing.
+            visible: box.id >= 0 || App.scanning || self.width > 24px;
+            label: box.name + ", " + box.size;
+            clicked => { if (box.id >= 0) { App.open-box(box.id); } }
+            property <string> fact: box.name + " takes " + box.size;
+            changed hovered => {
+                if (self.hovered) {
+                    root.hovered-text = self.fact;
+                } else if (root.hovered-text == self.fact) {
+                    root.hovered-text = "";
+                }
+            }
+            // Boxes keep growing during a scan.
+            changed fact => { if (self.hovered) { root.hovered-text = self.fact; } }
+            if self.width > 64px: VerticalLayout {
+                padding-left: 13px;
+                padding-right: 8px;
+                padding-top: 11px;
+                alignment: start;
+                spacing: 1px;
+                Label { text: box.name; font-size: 14px; font-weight: 600; color: box.id < 0 && !App.scanning ? Theme.text : Theme.on-accent; }
+                Label { text: box.size; font-size: Theme.small; color: box.id < 0 && !App.scanning ? Theme.text : Theme.on-accent; }
+            }
+        }
+    }
+    // The board, which also shows how far a scan is.
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: #4a4a4e;
+        clip: true;
+        if App.scanning: Rectangle {
+            property <float> sweep: App.progress >= 0 ? 0 : mod(animation-tick() / 1ms, 1400) / 1400;
+            background: Theme.accent;
+            border-radius: 1.5px;
+            x: App.progress >= 0 ? 0px : (parent.width + self.width) * self.sweep - self.width;
+            width: App.progress >= 0 ? parent.width * App.progress : parent.width * 0.25;
+        }
+    }
+}
+
+component Mix inherits Rectangle {
+    in property <[Part]> parts;
+    height: 10px;
+    border-radius: 3px;
+    clip: true;
+    for part[i] in root.parts: Rectangle {
+        x: root.width * part.x;
+        width: max(1px, root.width * part.w - (i == root.parts.length - 1 ? 0px : 1.5px));
+        background: part.color;
+    }
+}
+
+component TreeRow inherits Rectangle {
+    in property <Row> entry;
+    in property <int> position;
+    in property <bool> has-focus;
+    in property <bool> narrow;
+    callback menu(length, length);
+    height: Columns.row;
+    accessible-role: list-item;
+    accessible-label: entry.name + ", " + entry.size + ", " + entry.share-text;
+    accessible-item-selected: entry.selected;
+    accessible-item-index: position;
+    accessible-expandable: entry.can-open;
+    accessible-expanded: entry.open;
+    accessible-action-expand => { App.row-toggled(position); }
+    accessible-action-default => { App.row-clicked(position, false, false); }
+    Rectangle {
+        y: 1px;
+        height: parent.height - 2px;
+        border-radius: Theme.radius;
+        background: entry.selected ? Theme.selected : touch.has-hover || more.hovered ? Theme.hover : transparent;
+        border-width: root.has-focus ? 1.5px : 0px;
+        border-color: Theme.focus;
+    }
+    touch := TouchArea {
+        double-clicked => { App.row-opened(root.position); }
+        pointer-event(event) => {
+            if (event.kind != PointerEventKind.down) { return; }
+            if (event.button == PointerEventButton.right) {
+                if (!entry.selected) { App.row-clicked(root.position, false, false); }
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (event.button == PointerEventButton.left) {
+                App.row-clicked(root.position, event.modifiers.control, event.modifiers.shift);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 4px + min(entry.depth, 24) * 22px;
+        padding-right: 6px;
+        spacing: Columns.gap;
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            VerticalLayout {
+                alignment: center;
+                width: 24px;
+                if entry.can-open: IconButton {
+                    width: 24px;
+                    height: 24px;
+                    label: entry.open ? "Close folder" : "Open folder";
+                    tab-stop: false;
+                    icon: entry.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron.svg");
+                    clicked => { App.row-toggled(root.position); }
+                }
+            }
+            VerticalLayout { alignment: center; Picture { source: entry.icon; } }
+            Rectangle { width: 5px; }
+            Label { text: entry.name; horizontal-stretch: 1; min-width: 40px; }
+            if entry.note != "": Label { text: entry.note; color: Theme.soft; font-size: Theme.small; }
+        }
+        HorizontalLayout {
+            width: Columns.mix;
+            Rectangle {
+                width: Columns.bar;
+                Mix {
+                    x: 0;
+                    width: entry.share > 0 ? max(4px, Columns.bar * entry.share) : 0px;
+                    parts: entry.mix;
+                }
+            }
+            Label { text: entry.share-text; horizontal-alignment: right; horizontal-stretch: 1; }
+        }
+        Label { text: entry.size; width: Columns.size; horizontal-alignment: right; font-weight: 600; }
+        if !root.narrow: Label { text: entry.items; width: Columns.items; horizontal-alignment: right; }
+        if !root.narrow: Label { text: entry.modified; width: Columns.modified; horizontal-alignment: right; }
+        VerticalLayout {
+            alignment: center;
+            width: Columns.more;
+            more := IconButton {
+                width: 28px;
+                height: 28px;
+                label: "Actions for " + entry.name;
+                tab-stop: false;
+                icon: @image-url("icons/more.svg");
+                opacity: touch.has-hover || self.hovered || entry.selected ? 1 : 0;
+                clicked => {
+                    if (!entry.selected) { App.row-clicked(root.position, false, false); }
+                    root.menu(self.absolute-position.x, self.absolute-position.y + self.height);
+                }
+            }
+        }
+    }
+}
+
+component TypeLine inherits Pressable {
+    in property <TypeRow> type;
+    label: type.name + ", " + type.size;
+    height: type.inside ? 30px : 36px;
+    background: App.picked-type == type.key ? Theme.selected : self.hovered ? Theme.hover : transparent;
+    accessible-item-selected: App.picked-type == type.key;
+    clicked => { App.pick-type(type.key); }
+    HorizontalLayout {
+        padding-left: type.inside ? 28px : 8px;
+        padding-right: 10px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Picture { source: type.icon; width: type.inside ? 18px : 22px; height: self.width; }
+        }
+        Label { text: type.name; horizontal-stretch: 1; }
+        Label { text: type.size; horizontal-alignment: right; }
+    }
+}
+
+// What the selected entry is, whether it can go, and the two things people do next.
+component SelectionCard inherits Rectangle {
+    border-radius: 14px;
+    background: Theme.raised;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            if App.selection-single: VerticalLayout { alignment: center; Picture { source: App.selection-icon; width: 30px; height: 30px; } }
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                horizontal-stretch: 1;
+                Label { text: App.selection-title; font-size: 14px; font-weight: 600; }
+                if App.selection-detail != "": Label { text: App.selection-detail; font-size: Theme.small; }
+            }
+        }
+        if App.selection-path != "": Text {
+            text: App.selection-path;
+            color: Theme.soft;
+            font-size: Theme.small;
+            wrap: char-wrap;
+            overflow: elide;
+            max-height: 50px;
+        }
+        if App.known-text != "": VerticalLayout {
+            spacing: 3px;
+            if App.known-title != "": Text {
+                text: App.known-title;
+                color: App.known-keep ? Theme.danger : Theme.text;
+                font-size: Theme.body;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Text { text: App.known-text; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+        }
+        if App.known-text == "" && App.selection-locked != "": Text { text: App.selection-locked + "."; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+        if App.selection-real: VerticalLayout {
+            padding-top: 4px;
+            spacing: 6px;
+            if App.selection-single: Button { text: "Show in Explorer"; clicked => { App.act(Action.reveal); } }
+            if !App.known-keep && App.selection-locked == "": Button { text: "Move to Recycle Bin"; clicked => { App.act(Action.recycle); } }
+        }
+    }
+}
+
+component GrownLine inherits Pressable {
+    in property <GrownRow> entry;
+    label: entry.name + ", " + entry.more;
+    height: 34px;
+    background: self.hovered ? Theme.hover : transparent;
+    clicked => { App.show-entry(entry.id); }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 9px;
+        VerticalLayout { alignment: center; Picture { source: entry.icon; } }
+        Label { text: entry.name; horizontal-stretch: 1; }
+        Label { text: entry.more; horizontal-alignment: right; font-weight: 600; }
+    }
+}
+
+component PanelTitle inherits HorizontalLayout {
+    in property <string> text;
+    height: 30px;
+    padding-left: 8px;
+    Label { text: root.text; color: Theme.soft; font-size: Theme.small; }
+}
+
+// The kinds of files, what grew, and the selected entry.
+export component SidePanel inherits Rectangle {
+    width: 226px;
+    VerticalLayout {
+        padding-bottom: 14px;
+        PanelTitle { text: "All files by kind"; }
+        ListView {
+            vertical-stretch: 1;
+            for type in App.types: TypeLine { type: type; }
+        }
+        if App.grown.length > 0 && (App.selection-title == "" || Theme.tall): VerticalLayout {
+            PanelTitle { text: App.grown-title; }
+            for entry in App.grown: GrownLine { entry: entry; }
+        }
+        if App.selection-title != "": SelectionCard { }
+    }
+}
+
+export component FoldersView inherits Appear {
+    in property <bool> keyboard;
+    out property <string> hovered-text: shelf.hovered-text;
+    callback menu(length, length);
+    property <bool> narrow: root.width < 860px;
+    property <int> at: App.focus-row;
+    changed at => { if (root.keyboard) { root.reveal(at); } }
+    property <int> asked: App.reveal;
+    changed asked => { root.reveal(at); }
+    property <int> turn: App.rows-turn;
+    changed turn => { list.content-y = 0; }
+    property <int> menu-turn: App.menu-turn;
+    changed menu-turn => {
+        if (at >= 0) {
+            root.menu(list.absolute-position.x + 80px, list.absolute-position.y + list.content-y + (at + 1) * Columns.row);
+        }
+    }
+    function reveal(position: int) {
+        if (position < 0) { return; }
+        if (position * Columns.row < -list.content-y) {
+            list.content-y = -position * Columns.row;
+        } else if ((position + 1) * Columns.row > -list.content-y + list.visible-height) {
+            list.content-y = list.visible-height - (position + 1) * Columns.row;
+        }
+    }
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: Theme.side;
+            padding-right: Theme.side;
+            shelf := Shelf { }
+        }
+        Rectangle { height: 12px; }
+        HorizontalLayout {
+            padding-left: Theme.side - 10px;
+            padding-right: Theme.side - 10px;
+            spacing: 20px;
+            vertical-stretch: 1;
+            Rectangle {
+                horizontal-stretch: 1;
+                // A fast scan has no folders to show until it is done.
+                if App.scanning && App.rows.length == 0: Empty { busy: true; title: "Scanning"; text: App.scan-status; }
+                VerticalLayout {
+                    HorizontalLayout {
+                        height: 30px;
+                        padding-left: 34px;
+                        padding-right: 6px;
+                        spacing: Columns.gap;
+                        visible: App.rows.length > 0;
+                        HeaderCell { text: "Name"; on: App.sort == SortBy.name; up: App.sort-up; horizontal-stretch: 1; clicked => { App.sort-by(SortBy.name); } }
+                        HeaderCell { text: "What's inside"; on: App.sort == SortBy.share; up: App.sort-up; width: Columns.mix; clicked => { App.sort-by(SortBy.share); } }
+                        HeaderCell { text: "Size"; on: App.sort == SortBy.size; up: App.sort-up; width: Columns.size; right: true; clicked => { App.sort-by(SortBy.size); } }
+                        if !root.narrow: HeaderCell { text: "Items"; on: App.sort == SortBy.items; up: App.sort-up; width: Columns.items; right: true; clicked => { App.sort-by(SortBy.items); } }
+                        if !root.narrow: HeaderCell { text: "Changed"; on: App.sort == SortBy.modified; up: App.sort-up; width: Columns.modified; right: true; clicked => { App.sort-by(SortBy.modified); } }
+                        Rectangle { width: Columns.more; }
+                    }
+                    list := ListView {
+                        accessible-role: AccessibleRole.list;
+                        accessible-label: "Folders and files by size";
+                        for row[i] in App.rows: TreeRow {
+                            entry: row;
+                            position: i;
+                            narrow: root.narrow;
+                            has-focus: root.keyboard && i == App.focus-row;
+                            menu(x, y) => { root.menu(x, y); }
+                        }
+                    }
+                }
+            }
+            if root.width >= 1020px && !App.scanning: SidePanel { }
+        }
+    }
+}

@@ -1,0 +1,100 @@
+export enum Page { start, folders, map, largest, duplicates, cleanup, settings }
+export enum DriveKind { fixed, removable, network, optical }
+export enum Action { open, reveal, terminal, copy-path, properties, recycle, delete, zoom, rescan, export }
+export enum SortBy { name, share, size, items, modified }
+
+export struct Drive {
+    name: string,
+    detail: string,
+    free: string,
+    used: float,
+    kind: DriveKind,
+}
+
+export struct Part { x: float, w: float, color: color }
+
+export struct Row {
+    id: int,
+    depth: int,
+    name: string,
+    folder: bool,
+    icon: image,
+    open: bool,
+    can-open: bool,
+    share: float,
+    share-text: string,
+    size: string,
+    items: string,
+    modified: string,
+    // What is inside, largest first.
+    mix: [Part],
+    // Why this row is special, such as "Link" or "No access".
+    note: string,
+    selected: bool,
+}
+
+export struct FileRow {
+    id: int,
+    name: string,
+    place: string,
+    size: string,
+    modified: string,
+    icon: image,
+    selected: bool,
+}
+
+export struct TypeRow {
+    key: int,
+    name: string,
+    size: string,
+    icon: image,
+    // A file type inside the picked kind.
+    inside: bool,
+}
+
+// Places on the shelf are shares of its width, from 0 to 1.
+export struct ShelfBox {
+    id: int,
+    x: float,
+    w: float,
+    name: string,
+    size: string,
+    color: color,
+    opens: bool,
+}
+
+export struct DupeRow {
+    header: bool,
+    group: int,
+    id: int,
+    name: string,
+    detail: string,
+    size: string,
+    checked: bool,
+    // Position in `App.kind-icons`.
+    kind: int,
+}
+
+// A folder that is larger than at an earlier scan.
+export struct GrownRow { id: int, name: string, more: string, icon: image }
+
+export struct PlaceRow {
+    name: string,
+    detail: string,
+    size: string,
+    empty: bool,
+}
+
+// Something on the drive that can usually go.
+export struct SpareRow { id: int, name: string, detail: string, size: string, icon: image }
+
+// `gap` puts a line above it.
+export struct MenuItem { text: string, keys: string, action: Action, danger: bool, gap: bool }
+
+export struct Crumb { id: int, name: string }
+
+export struct Label { x: length, y: length, w: length, h: length, name: string, size: string, dim: bool }
+
+export struct Area { x: length, y: length, w: length, h: length }
+
+export struct Change { kind: string, text: string }

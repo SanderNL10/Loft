@@ -1,0 +1,100 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Ease } from "theme.slint";
+import { DriveKind, Drive } from "data.slint";
+import { App } from "state.slint";
+import { Icon, Label, Button, Appear, Pressable, Face, Empty, Headline } from "widgets.slint";
+
+component DriveTile inherits Pressable {
+    in property <Drive> drive;
+    in property <int> position;
+    property <bool> full: drive.used > 0.9;
+    property <bool> risen: !Theme.motion;
+    label: "Scan " + drive.name + ", " + drive.free;
+    border-radius: 24px;
+    background: self.pressed ? #ffffff14 : self.hovered ? Theme.hover : transparent;
+    animate background { duration: Theme.quick; }
+    changed hovered => { if (self.hovered) { face.blink(); } }
+    init => { risen = true; }
+    face := Face {
+        property <float> level: root.risen ? drive.used : 0;
+        animate level { duration: Theme.motion ? 700ms : 0ms; delay: Theme.motion ? 60ms * root.position : 0ms; easing: Ease.glide; }
+        x: (parent.width - self.width) / 2;
+        y: 20px;
+        width: 172px;
+        value: self.level;
+        warn: root.full;
+    }
+    HorizontalLayout {
+        y: 176px;
+        height: 24px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 7px;
+        alignment: center;
+        if drive.kind != DriveKind.fixed: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: drive.kind == DriveKind.removable ? @image-url("icons/usb.svg")
+                    : drive.kind == DriveKind.network ? @image-url("icons/network.svg")
+                    : @image-url("icons/disc.svg");
+            }
+        }
+        Label { text: drive.name; font-size: 16px; font-weight: 600; }
+    }
+    Label {
+        y: 201px;
+        width: 100%;
+        height: 20px;
+        text: drive.free;
+        color: root.full ? Theme.danger : Theme.soft;
+        horizontal-alignment: center;
+    }
+}
+
+export component StartView inherits Appear {
+    ScrollView {
+        content-width: self.visible-width;
+        VerticalLayout {
+            alignment: start;
+            padding-top: max(20px, (root.height - 200px - grid.height) / 2.6);
+            padding-bottom: 28px;
+            Headline { text: "What is taking up space?"; horizontal-alignment: center; }
+            Rectangle { height: 26px; }
+            if App.drives-loading && App.drives.length == 0: Empty { height: 240px; busy: true; title: "Looking for drives"; }
+            grid := Rectangle {
+                property <int> count: App.drives.length;
+                property <length> tile: 228px;
+                property <int> fit: max(1, floor((root.width - 40px) / self.tile));
+                // Up to four in one row, more in even rows.
+                property <int> columns: max(1, min(self.fit, self.count <= 4 ? self.count : ceil(self.count / ceil(self.count / 4))));
+                property <int> lines: ceil(self.count / self.columns);
+                height: self.lines * 240px;
+                for drive[i] in App.drives: DriveTile {
+                    property <int> line: floor(i / grid.columns);
+                    property <int> here: min(grid.columns, grid.count - self.line * grid.columns);
+                    drive: drive;
+                    position: i;
+                    x: (grid.width - self.here * grid.tile) / 2 + (i - self.line * grid.columns) * grid.tile + 4px;
+                    y: self.line * 240px;
+                    width: grid.tile - 8px;
+                    height: 232px;
+                    clicked => { App.scan-drive(i); }
+                }
+            }
+            Rectangle { height: 24px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                Button { text: "Choose a folder"; clicked => { App.scan-folder(); } }
+                if !App.elevated: Button { text: "Turn on fast scan"; clicked => { App.fast-scan(); } }
+            }
+            if !App.elevated: Rectangle { height: 12px; }
+            if !App.elevated: Label {
+                text: "Much faster on NTFS drives. Windows asks for administrator rights.";
+                color: Theme.soft;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

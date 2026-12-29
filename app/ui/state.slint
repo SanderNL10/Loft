@@ -1,0 +1,159 @@
+import { Page, Drive, Row, ShelfBox, FileRow, TypeRow, DupeRow, GrownRow, SpareRow, MenuItem, PlaceRow, Crumb, Label, Area, Change, Action, SortBy } from "data.slint";
+
+// The only link between the interface and the Rust code.
+export global App {
+    in-out property <Page> page: Page.start;
+    in property <bool> has-scan;
+    in property <bool> scanning;
+    in property <float> progress;
+    in property <string> scan-name;
+    in property <string> scan-status;
+    in property <string> scan-note;
+    // Offers a scan as administrator when folders were locked.
+    in property <string> scan-locked;
+    in property <string> total-size;
+    in property <string> total-text;
+    callback show(Page);
+    callback cancel-scan;
+    callback rescan;
+
+    in property <[Drive]> drives;
+    in property <bool> drives-loading;
+    in property <bool> elevated;
+    callback scan-drive(int);
+    callback scan-folder;
+    callback fast-scan;
+
+    in property <[Crumb]> crumbs;
+    callback go-to(int);
+    callback go-up;
+
+    in property <[ShelfBox]> shelf;
+    // Where the boxes come from when the shelf changes folder.
+    in property <float> shelf-from-x;
+    in property <float> shelf-from-w: 1;
+    in property <int> shelf-turn;
+    callback open-box(int);
+
+    in property <[Row]> rows;
+    in property <int> focus-row: -1;
+    // Counted up to scroll the list to the focus row.
+    in property <int> reveal;
+    // Counted up when the list shows another folder, to start at its top.
+    in-out property <int> rows-turn;
+    // Counted up when the keyboard asks for the menu.
+    in-out property <int> menu-turn;
+    in property <SortBy> sort: SortBy.size;
+    in property <bool> sort-up;
+    in property <[TypeRow]> types;
+    in-out property <int> picked-type: -1;
+    in property <string> picked-name;
+    in property <[image]> kind-icons;
+    in property <string> grown-title;
+    in property <[GrownRow]> grown;
+    callback show-entry(int);
+    callback row-clicked(int, bool, bool);
+    callback row-toggled(int);
+    callback row-opened(int);
+    callback sort-by(SortBy);
+    callback pick-type(int);
+    // Returns true when the key was used.
+    callback key(string, bool, bool) -> bool;
+
+    in property <image> map-image;
+    in property <image> map-previous;
+    in property <Area> map-from;
+    in property <bool> map-inward;
+    in property <int> map-turn;
+    in property <[Label]> map-labels;
+    in property <Area> map-hover;
+    in property <string> map-hover-name;
+    in property <string> map-hover-size;
+    in property <Area> map-selected;
+    callback map-resized(length, length);
+    callback map-moved(length, length);
+    callback map-left;
+    callback map-clicked(length, length);
+    callback map-zoomed(length, length);
+
+    in property <[FileRow]> files;
+    in property <string> files-note;
+    in property <string> files-total;
+    // Changes with every new list, which then starts at the top.
+    in property <int> files-turn;
+    in property <bool> files-busy;
+    in property <SortBy> files-sort: SortBy.size;
+    in property <bool> files-up;
+    callback sort-files(SortBy);
+    in-out property <string> query;
+    callback search(string);
+
+    in property <[DupeRow]> dupes;
+    in property <int> dupe-state; // 0 not started, 1 running, 2 done
+    in property <float> dupe-progress;
+    in property <string> dupe-summary;
+    in property <string> dupe-picked;
+    callback find-dupes;
+    callback stop-dupes;
+    callback toggle-dupe(int);
+    callback pick-dupes;
+    callback clear-dupes;
+    callback remove-dupes;
+
+    in property <[PlaceRow]> places;
+    in property <bool> places-busy;
+    callback clean-place(int);
+    callback open-storage;
+    callback open-bin;
+    in property <[SpareRow]> spare;
+
+    in property <string> selection-title;
+    in property <bool> selection-real;
+    in property <bool> selection-single;
+    in property <bool> selection-folder;
+    in property <string> selection-detail;
+    in property <string> selection-path;
+    in property <image> selection-icon;
+    // Why it cannot be deleted, or empty.
+    in property <string> selection-locked;
+    callback pick-entry(int);
+    callback menu() -> [MenuItem];
+    // What a well-known file or folder is, and whether it can go.
+    in property <string> known-title;
+    in property <string> known-text;
+    in property <bool> known-keep;
+    callback act(Action);
+
+    in-out property <bool> dialog-open;
+    in property <string> dialog-title;
+    in property <string> dialog-text;
+    in property <string> dialog-path;
+    in property <string> dialog-button;
+    // Red button, only for what cannot be undone.
+    in property <bool> dialog-danger;
+    callback dialog-done(bool);
+
+    in property <string> toast;
+
+    in property <bool> on-disk;
+    in property <bool> always-fast;
+    in property <bool> check-updates;
+    callback set-on-disk(bool);
+    callback set-always-fast(bool);
+    callback set-check-updates(bool);
+    in property <bool> effects;
+    in property <bool> sounds;
+    callback set-effects(bool);
+    callback set-sounds(bool);
+    // The light tick of a pressed control.
+    callback tap;
+
+    in property <string> version;
+    in property <int> update-state; // 0 idle, 1 checking, 2 current, 3 available, 4 downloading, 5 ready, 6 failed
+    in property <string> update-text;
+    in property <float> update-progress;
+    in property <[Change]> changes;
+    callback update-action;
+    callback open-link(string);
+    callback close-window;
+}

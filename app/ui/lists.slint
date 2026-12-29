@@ -1,0 +1,288 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { FileRow, DupeRow, SortBy } from "data.slint";
+import { App } from "state.slint";
+import { Picture, Pressable, IconButton, HeaderCell, Label, Bar, Button, Check, Appear, Empty } from "widgets.slint";
+import { SidePanel } from "folders.slint";
+
+component FileLine inherits Rectangle {
+    in property <FileRow> file;
+    in property <int> position;
+    in property <bool> has-focus;
+    callback menu(length, length);
+    height: 52px;
+    accessible-role: list-item;
+    accessible-label: file.name + ", " + file.size + ", in " + file.place;
+    accessible-item-selected: file.selected;
+    accessible-action-default => { App.row-clicked(position, false, false); }
+    Rectangle {
+        y: 1px;
+        height: parent.height - 2px;
+        border-radius: Theme.radius;
+        background: file.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+        border-width: root.has-focus ? 1.5px : 0px;
+        border-color: Theme.focus;
+    }
+    touch := TouchArea {
+        double-clicked => { App.row-opened(root.position); }
+        pointer-event(event) => {
+            if (event.kind != PointerEventKind.down) { return; }
+            if (event.button == PointerEventButton.right) {
+                if (!file.selected) { App.row-clicked(root.position, false, false); }
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (event.button == PointerEventButton.left) {
+                App.row-clicked(root.position, event.modifiers.control, event.modifiers.shift);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 14px;
+        spacing: 13px;
+        VerticalLayout {
+            alignment: center;
+            Picture { source: file.icon; width: 28px; height: 28px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Label { text: file.name; }
+            Label { text: file.place; color: Theme.soft; font-size: Theme.small; }
+        }
+        Label { text: file.modified; width: 96px; horizontal-alignment: right; }
+        Label { text: file.size; width: 84px; horizontal-alignment: right; font-weight: 600; }
+    }
+}
+
+export component FilesView inherits Appear {
+    in property <bool> keyboard;
+    in property <string> nothing: "Nothing found";
+    property <bool> side: root.width >= 1020px;
+    property <int> turn: App.files-turn;
+    changed turn => { list.content-y = 0; }
+    property <int> menu-turn: App.menu-turn;
+    changed menu-turn => {
+        if (at >= 0) {
+            root.menu(list.absolute-position.x + 80px, list.absolute-position.y + list.content-y + (at + 1) * 52px);
+        }
+    }
+    callback menu(length, length);
+    property <int> at: App.focus-row;
+    changed at => { if (root.keyboard) { root.reveal(at); } }
+    function reveal(position: int) {
+        if (position < 0) { return; }
+        if (position * 52px < -list.content-y) {
+            list.content-y = -position * 52px;
+        } else if ((position + 1) * 52px > -list.content-y + list.visible-height) {
+            list.content-y = list.visible-height - (position + 1) * 52px;
+        }
+    }
+    Rectangle {
+        x: Theme.side - 10px;
+        width: parent.width - 2 * (Theme.side - 10px) - (root.side ? 246px : 0px);
+        if App.files.length == 0: Empty {
+            busy: App.files-busy;
+            title: App.files-busy ? "Searching" : root.nothing;
+            text: App.files-busy ? "" : App.files-note;
+        }
+        VerticalLayout {
+            padding-bottom: 6px;
+            HorizontalLayout {
+                height: 30px;
+                padding-left: 51px;
+                padding-right: 14px;
+                spacing: 13px;
+                visible: App.files.length > 0;
+                HeaderCell { text: "Name"; on: App.files-sort == SortBy.name; up: App.files-up; horizontal-stretch: 1; clicked => { App.sort-files(SortBy.name); } }
+                HeaderCell { text: "Changed"; on: App.files-sort == SortBy.modified; up: App.files-up; width: 96px; right: true; clicked => { App.sort-files(SortBy.modified); } }
+                HeaderCell { text: "Size"; on: App.files-sort == SortBy.size; up: App.files-up; width: 84px; right: true; clicked => { App.sort-files(SortBy.size); } }
+            }
+            list := ListView {
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Files";
+                for file[i] in App.files: FileLine {
+                    file: file;
+                    position: i;
+                    has-focus: root.keyboard && i == App.focus-row;
+                    menu(x, y) => { root.menu(x, y); }
+                }
+            }
+        }
+    }
+    if root.side: SidePanel {
+        x: parent.width - self.width - Theme.side + 10px;
+        height: parent.height;
+    }
+}
+
+component DupeLine inherits Rectangle {
+    in property <DupeRow> entry;
+    callback menu(length, length);
+    height: entry.header ? 48px : 38px;
+    if entry.header: HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 14px;
+        padding-top: 10px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Picture { source: App.kind-icons[entry.kind]; } }
+        Label { text: entry.name; font-weight: 600; horizontal-stretch: 1; }
+        Label { text: entry.detail; color: Theme.soft; }
+        Label { text: entry.size; width: 84px; horizontal-alignment: right; font-weight: 600; }
+    }
+    if !entry.header: line := Pressable {
+        label: entry.name;
+        background: self.hovered || more.hovered ? Theme.hover : transparent;
+        accessible-role: checkbox;
+        accessible-checkable: true;
+        accessible-checked: entry.checked;
+        clicked => { App.toggle-dupe(entry.id); }
+        context(x, y) => {
+            App.pick-entry(entry.id);
+            root.menu(x, y);
+        }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 14px;
+            spacing: 14px;
+            VerticalLayout { alignment: center; Check { on: entry.checked; } }
+            Label { text: entry.name; horizontal-stretch: 1; }
+            Label { text: entry.detail; width: 96px; horizontal-alignment: right; }
+            VerticalLayout {
+                alignment: center;
+                more := IconButton {
+                    width: 28px;
+                    height: 28px;
+                    label: "Actions for " + entry.name;
+                    icon: @image-url("icons/more.svg");
+                    opacity: line.hovered || self.hovered || self.focused ? 1 : 0;
+                    clicked => {
+                        App.pick-entry(entry.id);
+                        root.menu(self.absolute-position.x, self.absolute-position.y + self.height);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component DuplicatesView inherits Appear {
+    callback menu(length, length);
+    VerticalLayout {
+        padding-left: Theme.side - 10px;
+        padding-right: Theme.side - 10px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        if App.dupe-state == 2 && App.dupes.length > 0: HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            padding-left: 10px;
+            Label { text: App.dupe-summary; color: Theme.soft; horizontal-stretch: 1; }
+            Button { text: "Select extra copies"; clicked => { App.pick-dupes(); } }
+            if App.dupe-picked != "": Button { text: "Clear"; clicked => { App.clear-dupes(); } }
+            if App.dupe-picked != "": Button { text: App.dupe-picked; primary: true; clicked => { App.remove-dupes(); } }
+        }
+        Rectangle {
+            if App.dupe-state == 0: Empty {
+                title: "Find duplicate files";
+                text: "Compares the contents of files over 1 MB. Nothing is deleted.";
+                Rectangle { height: 8px; }
+                HorizontalLayout { alignment: center; Button { text: "Find duplicates"; primary: true; clicked => { App.find-dupes(); } } }
+            }
+            if App.dupe-state == 1: Empty {
+                busy: true;
+                title: "Comparing files";
+                text: App.dupe-summary;
+                Rectangle { height: 8px; }
+                HorizontalLayout { alignment: center; Bar { width: 280px; value: App.dupe-progress; } }
+                Rectangle { height: 8px; }
+                HorizontalLayout { alignment: center; Button { text: "Cancel"; clicked => { App.stop-dupes(); } } }
+            }
+            if App.dupe-state == 2 && App.dupes.length == 0: Empty {
+                title: "No duplicates";
+                text: "Every file over 1 MB is different.";
+            }
+            if App.dupe-state == 2 && App.dupes.length > 0: VerticalLayout {
+                padding-bottom: 6px;
+                ListView { for row in App.dupes: DupeLine {
+                        entry: row;
+                        menu(x, y) => { root.menu(x, y); }
+                    } }
+            }
+        }
+    }
+}
+
+component PlaceLine inherits Rectangle {
+    in property <image> icon;
+    in property <string> name;
+    in property <string> detail;
+    in property <string> size;
+    in property <string> action;
+    in property <bool> enabled: true;
+    // A second, quieter button.
+    in property <string> other;
+    callback act;
+    callback look;
+    height: 80px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        spacing: 18px;
+        VerticalLayout { alignment: center; Picture { source: root.icon; width: 38px; height: 38px; } }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Label { text: root.name; font-size: 16px; font-weight: 600; }
+            Label { text: root.detail; color: Theme.soft; }
+        }
+        Label { text: root.size; font-size: 16px; font-weight: 600; }
+        if root.other != "": VerticalLayout { alignment: center; Button { text: root.other; clicked => { root.look(); } } }
+        VerticalLayout { alignment: center; Button { text: root.action; enabled: root.enabled; clicked => { root.act(); } } }
+    }
+}
+
+export component CleanupView inherits Appear {
+    ScrollView {
+        content-width: self.visible-width;
+        VerticalLayout {
+            padding-left: Theme.side;
+            padding-right: Theme.side;
+            padding-bottom: 24px;
+            alignment: start;
+            for place[i] in App.places: PlaceLine {
+                icon: i == 0 ? @image-url("icons/dir-bin.svg") : @image-url("icons/dir-appdata.svg");
+                name: place.name;
+                detail: place.detail;
+                size: place.size;
+                action: "Empty";
+                other: i == 0 ? "Open" : "";
+                look => { App.open-bin(); }
+                enabled: !place.empty && !App.places-busy;
+                act => { App.clean-place(i); }
+            }
+            PlaceLine {
+                icon: @image-url("icons/dir-windows.svg");
+                name: "Windows files";
+                detail: "Old updates and system files. Windows removes these itself.";
+                action: "Open Windows settings";
+                act => { App.open-storage(); }
+            }
+            if App.spare.length > 0: VerticalLayout {
+                padding-top: 26px;
+                padding-bottom: 4px;
+                spacing: 3px;
+                Label { text: "Worth a look on this drive"; font-size: 19px; font-weight: 700; }
+                Label { text: "Large things that can often go. Loft deletes nothing here by itself."; color: Theme.soft; }
+            }
+            for entry in App.spare: PlaceLine {
+                icon: entry.icon;
+                name: entry.name;
+                detail: entry.detail;
+                size: entry.size;
+                action: "Show";
+                act => { App.show-entry(entry.id); }
+            }
+        }
+    }
+}

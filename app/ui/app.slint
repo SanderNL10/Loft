@@ -1,0 +1,473 @@
+import { Theme, Ease } from "theme.slint";
+import { App } from "state.slint";
+import { Page, Action, SortBy, MenuItem } from "data.slint";
+import { Icon, Picture, IconButton, CaptionButton, Pressable, Label, Button, Tabs, SearchField, Headline } from "widgets.slint";
+import "../assets/fonts/LoftSans-Regular.ttf";
+import "../assets/fonts/LoftSans-SemiBold.ttf";
+import "../assets/fonts/LoftSans-Bold.ttf";
+import { StartView } from "start.slint";
+import { FoldersView } from "folders.slint";
+import { MapView } from "map.slint";
+import { FilesView, DuplicatesView, CleanupView } from "lists.slint";
+import { SettingsView } from "settings.slint";
+
+export { App, Theme }
+export * from "data.slint";
+
+component MenuLine inherits Rectangle {
+    in property <MenuItem> item;
+    in property <bool> on;
+    callback clicked;
+    callback entered;
+    height: item.gap ? 41px : 32px;
+    accessible-role: button;
+    accessible-label: item.text;
+    accessible-action-default => { root.clicked(); }
+    if item.gap: Rectangle { y: 4px; height: 1px; background: Theme.line; }
+    Rectangle {
+        y: parent.height - self.height;
+        height: 32px;
+        border-radius: 9px;
+        background: root.on ? #ffffff17 : transparent;
+        touch := TouchArea {
+            changed has-hover => { if (self.has-hover) { root.entered(); } }
+            clicked => { root.clicked(); }
+        }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 24px;
+            Label { text: item.text; color: item.danger ? Theme.danger : Theme.text; horizontal-stretch: 1; }
+            if item.keys != "": Label { text: item.keys; color: Theme.soft; font-size: Theme.small; }
+        }
+    }
+}
+
+// The selection when there is no room for the side panel.
+component SelectionBar inherits Rectangle {
+    height: 58px;
+    background: Theme.raised;
+    HorizontalLayout {
+        padding-left: Theme.side;
+        padding-right: Theme.side;
+        spacing: 12px;
+        if App.selection-single: VerticalLayout { alignment: center; Picture { source: App.selection-icon; width: 26px; height: 26px; } }
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            Label { text: App.selection-title; font-weight: 600; }
+            if App.selection-detail != "" || App.known-title != "": Label {
+                text: App.known-title != "" ? App.selection-detail + ". " + App.known-title + "." : App.selection-detail;
+                font-size: Theme.small;
+            }
+        }
+        if App.selection-single && App.selection-real: VerticalLayout { alignment: center; Button { text: "Show in Explorer"; clicked => { App.act(Action.reveal); } } }
+        if App.selection-real && !App.known-keep && App.selection-locked == "": VerticalLayout {
+            alignment: center;
+            Button { text: "Move to Recycle Bin"; clicked => { App.act(Action.recycle); } }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Loft";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 820px;
+    min-height: 520px;
+    background: Theme.window;
+    default-font-family: "Loft Sans";
+    default-font-size: 13.5px;
+    no-frame: true;
+    resize-border-width: self.maximized ? 0px : 6px;
+
+    property <bool> keyboard;
+    property <bool> searching: App.query != "" && App.page != Page.settings;
+    property <string> hovered-text;
+    property <length> menu-x;
+    property <length> menu-y;
+
+    public function focus-content() { keys.focus(); }
+
+    property <[MenuItem]> menu-items;
+    property <int> menu-at: -1;
+    // The title, and one gap in every menu.
+    property <length> menu-height: menu-items.length * 32px + 51px;
+    property <length> caption: root.width < 960px ? 48px : 58px;
+    property <bool> wide: root.width >= 1020px;
+
+    function open-menu(x: length, y: length) {
+        menu-items = App.menu();
+        if (menu-items.length == 0) { return; }
+        menu-at = keyboard ? 0 : -1;
+        menu-x = min(x, root.width - 252px);
+        menu-y = max(8px, min(y, root.height - menu-height - 8px));
+        menu.show();
+    }
+    function close-menu() {
+        menu.close();
+        keys.focus();
+    }
+    function run-menu(at: int) {
+        close-menu();
+        App.act(menu-items[at].action);
+    }
+
+    function fit() {
+        Theme.side = App.page == Page.map ? 28px : max(28px, (root.width - 1480px) / 2);
+        Theme.tall = root.height > 740px;
+    }
+    property <Page> page: App.page;
+    changed page => { fit(); }
+    changed width => { fit(); }
+    changed height => { fit(); }
+    init => { fit(); }
+
+    property <bool> asking: App.dialog-open;
+    changed asking => { Theme.modal = asking; }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (App.dialog-open) {
+                if (event.text == Key.Escape) { App.dialog-done(false); }
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                if (App.has-scan) { search.take-focus(); }
+                return accept;
+            }
+            if (App.key(event.text, event.modifiers.control, event.modifiers.shift)) {
+                root.keyboard = true;
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.keyboard = false;
+                    keys.focus();
+                }
+            }
+        }
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            // Title bar and pages in one
+            Rectangle {
+                height: 56px;
+                WindowMoveArea {
+                    TouchArea { double-clicked => { root.maximized = !root.maximized; } }
+                }
+                HorizontalLayout {
+                    padding-left: 18px;
+                    drive := Rectangle {
+                        min-width: 120px;
+                        max-width: 230px;
+                        drive-touch := TouchArea { clicked => { App.show(Page.start); } }
+                        accessible-role: button;
+                        accessible-label: "Choose a drive";
+                        accessible-action-default => { App.show(Page.start); }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 10px;
+                            padding-right: 14px;
+                            VerticalLayout { alignment: center; Image { source: @image-url("../assets/icon.svg"); width: 26px; height: 26px; } }
+                            Label { text: App.scan-name == "" ? "Loft" : App.scan-name; font-size: 14.5px; font-weight: 600; max-width: 170px; opacity: drive-touch.has-hover ? 0.75 : 1; }
+                        }
+                    }
+                    if App.has-scan: Tabs {
+                        gap: root.width < 960px ? 7px : 13px;
+                        items: ["Folders", "Map", "Largest", "Duplicates", "Cleanup"];
+                        first-only: App.scanning;
+                        current: App.page == Page.folders ? 0 : App.page == Page.map ? 1 : App.page == Page.largest ? 2
+                            : App.page == Page.duplicates ? 3 : App.page == Page.cleanup ? 4 : -1;
+                        picked(i) => {
+                            App.tap();
+                            App.show(i == 0 ? Page.folders : i == 1 ? Page.map : i == 2 ? Page.largest : i == 3 ? Page.duplicates : Page.cleanup);
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; min-width: 8px; }
+                    VerticalLayout {
+                        alignment: center;
+                        visible: App.has-scan;
+                        search := SearchField {
+                            text <=> App.query;
+                            width: root.width < 960px ? 136px : 196px;
+                            enabled: App.has-scan && !App.scanning;
+                            edited(text) => { App.search(text); }
+                            leave => { keys.focus(); }
+                        }
+                    }
+                    Rectangle { width: 8px; }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            label: "Settings";
+                            icon: @image-url("icons/settings.svg");
+                            active: App.page == Page.settings;
+                            clicked => { App.show(App.page == Page.settings ? (App.has-scan ? Page.folders : Page.start) : Page.settings); }
+                            if App.update-state == 3 || App.update-state == 5: Rectangle {
+                                x: 24px;
+                                y: 3px;
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+                    Rectangle { width: 6px; }
+                    CaptionButton { label: "Minimize"; width: root.caption; icon: @image-url("icons/window-min.svg"); clicked => { root.minimized = true; } }
+                    CaptionButton {
+                        width: root.caption;
+                        label: root.maximized ? "Restore" : "Maximize";
+                        icon: root.maximized ? @image-url("icons/window-restore.svg") : @image-url("icons/window-max.svg");
+                        clicked => { root.maximized = !root.maximized; }
+                    }
+                    CaptionButton { label: "Close"; width: root.caption; icon: @image-url("icons/window-close.svg"); closes: true; clicked => { App.close-window(); } }
+                }
+            }
+
+            // What the page is about
+            if App.page != Page.start: HorizontalLayout {
+                height: 64px;
+                padding-left: Theme.side;
+                padding-right: Theme.side;
+                padding-bottom: 8px;
+                spacing: 14px;
+                property <bool> sized: !root.searching && (App.page == Page.folders || App.page == Page.map);
+                if sized && App.crumbs.length > 1: VerticalLayout {
+                    alignment: center;
+                    IconButton { label: "Up one folder"; icon: @image-url("icons/back.svg"); background: self.hovered ? #434347 : #38383b; clicked => { App.go-up(); } }
+                }
+                Headline {
+                    text: App.page == Page.settings ? "Settings" : root.searching ? "Search results" : sized ? App.total-size
+                        : App.page == Page.largest ? "Largest files" : App.page == Page.duplicates ? "Duplicates" : "Cleanup";
+                    horizontal-stretch: 0;
+                }
+                if sized: HorizontalLayout {
+                    horizontal-stretch: 1;
+                    padding-top: 9px;
+                    if root.hovered-text != "": Label { text: root.hovered-text; font-size: 14px; font-weight: 600; }
+                    if root.hovered-text == "" && App.crumbs.length > 1: HorizontalLayout {
+                        alignment: start;
+                        for crumb[i] in App.crumbs: HorizontalLayout {
+                            if i > 0: VerticalLayout { alignment: center; Icon { source: @image-url("icons/chevron.svg"); tint: Theme.soft; width: 14px; height: 14px; } }
+                            Rectangle {
+                                max-width: 180px;
+                                accessible-role: button;
+                                accessible-label: "Go to " + crumb.name;
+                                accessible-action-default => { App.go-to(crumb.id); }
+                                crumb-touch := TouchArea { clicked => { App.go-to(crumb.id); } }
+                                HorizontalLayout {
+                                    padding-left: 5px;
+                                    padding-right: 5px;
+                                    Label {
+                                        text: crumb.name;
+                                        font-size: 14px;
+                                        color: crumb-touch.has-hover || i == App.crumbs.length - 1 ? Theme.text : Theme.soft;
+                                        font-weight: i == App.crumbs.length - 1 ? 600 : 400;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.hovered-text == "" && App.crumbs.length <= 1: Label { text: App.total-text; color: Theme.soft; font-size: 14px; }
+                }
+                if (App.page == Page.largest || root.searching) && App.files.length > 0: HorizontalLayout {
+                    padding-top: 9px;
+                    Label { text: App.files-total; color: Theme.soft; }
+                }
+                if (App.page == Page.largest || root.searching) && App.picked-name != "": VerticalLayout {
+                    alignment: center;
+                    padding-top: 5px;
+                    Pressable {
+                        label: "Show all kinds";
+                        height: 30px;
+                        border-radius: 15px;
+                        background: self.hovered ? #434347 : #38383b;
+                        clicked => { App.pick-type(-1); }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 8px;
+                            spacing: 5px;
+                            Label { text: App.picked-name; font-weight: 600; }
+                            VerticalLayout { alignment: center; Icon { source: @image-url("icons/close.svg"); width: 16px; height: 16px; } }
+                        }
+                    }
+                }
+                if !sized: Rectangle { horizontal-stretch: 1; }
+                if sized && !App.scanning && App.scan-note != "" && root.width > 900px: HorizontalLayout {
+                    padding-top: 9px;
+                    Label { text: App.scan-note; color: Theme.soft; horizontal-alignment: right; }
+                }
+                if sized && !App.scanning && App.scan-locked != "": VerticalLayout {
+                    alignment: center;
+                    padding-top: 5px;
+                    Button { text: App.scan-locked; height: 30px; clicked => { App.fast-scan(); } }
+                }
+                if sized && !App.scanning: VerticalLayout {
+                    alignment: center;
+                    padding-top: 5px;
+                    IconButton { label: "Scan again"; icon: @image-url("icons/refresh.svg"); clicked => { App.rescan(); } }
+                }
+                if App.scanning && App.page != Page.settings: VerticalLayout {
+                    alignment: center;
+                    Button { text: "Cancel"; clicked => { App.cancel-scan(); } }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                if root.searching && App.page != Page.start: FilesView {
+                    keyboard: root.keyboard;
+                    menu(x, y) => { root.open-menu(x, y); }
+                }
+                if !root.searching && App.page == Page.folders: FoldersView {
+                    keyboard: root.keyboard;
+                    changed hovered-text => { root.hovered-text = self.hovered-text; }
+                    menu(x, y) => { root.open-menu(x, y); }
+                }
+                if !root.searching && App.page == Page.map: MapView { menu(x, y) => { root.open-menu(x, y); } }
+                if !root.searching && App.page == Page.largest: FilesView {
+                    keyboard: root.keyboard;
+                    nothing: "No files";
+                    menu(x, y) => { root.open-menu(x, y); }
+                }
+                if !root.searching && App.page == Page.duplicates: DuplicatesView { menu(x, y) => { root.open-menu(x, y); } }
+                if !root.searching && App.page == Page.cleanup: CleanupView { }
+                if App.page == Page.start: StartView { }
+                if App.page == Page.settings: SettingsView { }
+            }
+            if !root.wide && !App.scanning && App.selection-title != ""
+                && (root.searching || App.page == Page.folders || App.page == Page.map || App.page == Page.largest): SelectionBar { }
+        }
+    }
+
+    menu := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 244px;
+        height: root.menu-height;
+        close-policy: close-on-click;
+        Rectangle {
+            border-radius: 14px;
+            background: Theme.sheet;
+            border-width: 1px;
+            border-color: #4a4a4e;
+            menu-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.DownArrow) {
+                        root.menu-at = mod(root.menu-at + 1, root.menu-items.length);
+                    } else if (event.text == Key.UpArrow) {
+                        root.menu-at = root.menu-at <= 0 ? root.menu-items.length - 1 : root.menu-at - 1;
+                    } else if (event.text == Key.Return && root.menu-at >= 0) {
+                        root.run-menu(root.menu-at);
+                    } else if (event.text == Key.Escape) {
+                        root.close-menu();
+                    }
+                    accept
+                }
+                VerticalLayout {
+                    padding: 6px;
+                    HorizontalLayout {
+                        height: 30px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Label { text: App.selection-title; color: Theme.soft; font-size: Theme.small; }
+                    }
+                    for item[i] in root.menu-items: MenuLine {
+                        item: item;
+                        on: i == root.menu-at;
+                        entered => { root.menu-at = i; }
+                        clicked => { root.run-menu(i); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Short message that goes away by itself
+    Rectangle {
+        property <bool> shown: App.toast != "";
+        property <string> last;
+        x: (parent.width - self.width) / 2;
+        y: shown ? 68px : 56px;
+        width: min(root.width - 60px, toast-line.preferred-width);
+        height: 40px;
+        border-radius: 20px;
+        background: #47474b;
+        opacity: shown ? 1 : 0;
+        visible: self.opacity > 0;
+        animate y { duration: Theme.smooth; easing: Ease.glide; }
+        animate opacity { duration: Theme.smooth; }
+        accessible-role: text;
+        accessible-label: App.toast;
+        changed shown => { if (shown) { last = App.toast; } }
+        toast-line := HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            Label { text: App.toast != "" ? App.toast : last; font-weight: 500; }
+        }
+    }
+
+    // Confirmation
+    Rectangle {
+        background: #000000;
+        opacity: App.dialog-open ? 0.5 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.smooth; }
+        TouchArea { }
+    }
+    if App.dialog-open: Rectangle {
+        property <bool> shown;
+        init => {
+            shown = true;
+            cancel-scope.focus();
+        }
+        width: 440px;
+        height: dialog-box.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (shown || !Theme.motion ? 0px : 14px);
+        opacity: shown || !Theme.motion ? 1 : 0;
+        animate y { duration: Theme.smooth; easing: Ease.glide; }
+        animate opacity { duration: Theme.quick; }
+        border-radius: 22px;
+        background: Theme.sheet;
+        accessible-role: groupbox;
+        accessible-label: App.dialog-title;
+        cancel-scope := FocusScope {
+            // Only Escape works from the keyboard at first, so a stray Enter never deletes anything.
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    App.dialog-done(false);
+                    return accept;
+                }
+                reject
+            }
+        }
+        TouchArea { }
+        dialog-box := VerticalLayout {
+            padding: 24px;
+            spacing: 10px;
+            Text { text: App.dialog-title; color: Theme.text; font-size: 19px; font-weight: 700; wrap: word-wrap; }
+            Text { text: App.dialog-text; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+            if App.dialog-path != "": Text { text: App.dialog-path; color: Theme.soft; font-size: Theme.small; wrap: char-wrap; overflow: elide; max-height: 68px; }
+            Rectangle { height: 8px; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Cancel"; above: true; clicked => { App.dialog-done(false); } }
+                Button { text: App.dialog-button; above: true; primary: !App.dialog-danger; danger: App.dialog-danger; clicked => { App.dialog-done(true); } }
+            }
+        }
+    }
+}

@@ -1,0 +1,428 @@
+import { Theme, Ease } from "theme.slint";
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    width: 18px;
+    height: 18px;
+    colorize: tint;
+    image-fit: contain;
+}
+
+// A file or folder in its own colors.
+export component Picture inherits Image {
+    width: 22px;
+    height: 22px;
+    image-fit: contain;
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Pressable inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    out property <bool> hovered: touch.has-hover && enabled;
+    out property <bool> pressed: touch.pressed && enabled;
+    out property <bool> focused: scope.has-focus;
+    // Part of an open question, which has the keyboard to itself.
+    in property <bool> above;
+    // Off for buttons inside a row, which has keys of its own.
+    in property <bool> tab-stop: true;
+    callback clicked;
+    // A right click, at this place in the window.
+    callback context(length, length);
+    border-radius: Theme.radius;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    scope := FocusScope {
+        enabled: root.enabled && root.tab-stop && (root.above || !Theme.modal);
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: default;
+        clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    @children
+    if scope.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: Theme.focus;
+    }
+}
+
+export component IconButton inherits Pressable {
+    in property <image> icon;
+    in property <bool> active;
+    width: 34px;
+    height: 34px;
+    border-radius: self.height / 2;
+    background: self.pressed ? Theme.selected : self.hovered || active ? #ffffff17 : transparent;
+    animate background { duration: Theme.quick; }
+    Icon {
+        source: root.icon;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+// Minimize, maximize and close.
+export component CaptionButton inherits Pressable {
+    in property <image> icon;
+    in property <bool> closes;
+    border-radius: 0px;
+    background: !self.hovered ? transparent : closes ? #d9483f : #ffffff17;
+    animate background { duration: Theme.quick; }
+    Icon {
+        source: root.icon;
+        width: 26px;
+        height: 26px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+export component Button inherits Pressable {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> danger;
+    label: text;
+    height: 36px;
+    min-width: 84px;
+    border-radius: self.height / 2;
+    horizontal-stretch: 0;
+    opacity: self.enabled ? 1 : 0.45;
+    background: danger ? (self.hovered ? Theme.danger.brighter(12%) : Theme.danger)
+        : primary ? (self.hovered ? #ffffff : Theme.accent)
+        : (self.pressed ? Theme.selected : self.hovered ? #434347 : #38383b);
+    animate background { duration: Theme.quick; }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        Text {
+            text: root.text;
+            color: root.primary || root.danger ? Theme.on-accent : Theme.text;
+            font-size: Theme.body;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The pages. The eyes of the Loft folder sit under the open one and slide along.
+export component Tabs inherits Rectangle {
+    in property <[string]> items;
+    in property <int> current;
+    in property <length> gap: 13px;
+    // While scanning only the first page has something to show.
+    in property <bool> first-only;
+    callback picked(int);
+    property <length> middle;
+    accessible-role: tab-list;
+    width: line.preferred-width;
+    line := HorizontalLayout {
+        for item[i] in root.items: page := Pressable {
+            property <bool> on: i == root.current;
+            property <length> center: self.x + self.width / 2;
+            function mark() { if (on) { root.middle = center; } }
+            init => { mark(); }
+            changed on => { mark(); }
+            changed center => { mark(); }
+            label: item;
+            enabled: i == 0 || !root.first-only;
+            accessible-role: tab;
+            accessible-item-selected: on;
+            clicked => { root.picked(i); }
+            HorizontalLayout {
+                padding-left: root.gap;
+                padding-right: root.gap;
+                // Laid out in bold either way, so that nothing moves when the page changes.
+                Rectangle {
+                    bold := Label { text: item; font-weight: 600; opacity: page.on ? 1 : 0; }
+                    Label {
+                        text: item;
+                        color: page.hovered ? Theme.text : Theme.soft;
+                        opacity: page.on ? 0 : page.enabled ? 1 : 0.45;
+                    }
+                    width: bold.preferred-width;
+                }
+            }
+        }
+    }
+    if root.current >= 0: Rectangle {
+        x: root.middle - 6px;
+        y: root.height / 2 + 12px;
+        width: 12px;
+        height: 7px;
+        animate x { duration: Theme.smooth; easing: Ease.glide; }
+        Rectangle { x: 0px; width: 4px; border-radius: 2px; background: Theme.accent; }
+        Rectangle { x: 8px; width: 4px; border-radius: 2px; background: Theme.accent; }
+    }
+}
+
+export component SearchField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback leave;
+    public function take-focus() {
+        input.focus();
+        input.select-all();
+    }
+    height: 34px;
+    border-radius: 17px;
+    background: Theme.raised;
+    opacity: enabled ? 1 : 0.5;
+    border-width: input.has-focus ? 1.5px : 0px;
+    border-color: Theme.focus;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 4px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Icon { source: @image-url("icons/search.svg"); tint: Theme.soft; }
+        }
+        Rectangle {
+            clip: true;
+            input := TextInput {
+                enabled: root.enabled;
+                single-line: true;
+                color: Theme.text;
+                font-size: Theme.body;
+                selection-background-color: #ffffff40;
+                selection-foreground-color: Theme.text;
+                vertical-alignment: center;
+                accessible-role: text-input;
+                accessible-label: "Search files and folders";
+                edited => { root.edited(self.text); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        self.text = "";
+                        root.edited("");
+                        root.leave();
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow || event.text == Key.Return) {
+                        root.leave();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+            if input.text == "": Label { text: input.has-focus ? "Name, .mp4 or >1gb" : "Search"; color: Theme.soft; width: 100%; }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 26px;
+            if input.text != "": IconButton {
+                width: 26px;
+                height: 26px;
+                label: "Clear search";
+                icon: @image-url("icons/close.svg");
+                clicked => {
+                    input.text = "";
+                    root.edited("");
+                }
+            }
+        }
+    }
+}
+
+export component Bar inherits Rectangle {
+    in property <float> value;
+    in property <color> fill: Theme.accent;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.line;
+    Rectangle {
+        x: 0;
+        height: parent.height;
+        width: root.value <= 0 ? 0px : max(parent.height, parent.width * min(1, root.value));
+        border-radius: parent.border-radius;
+        background: root.fill;
+        animate width { duration: Theme.smooth; easing: Ease.glide; }
+    }
+}
+
+// A switch whose knob is one eye of the Loft folder.
+export component Toggle inherits Pressable {
+    in property <bool> on;
+    width: 42px;
+    height: 26px;
+    border-radius: 9px;
+    background: on ? Theme.accent : #47474b;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: on;
+    animate background { duration: Theme.quick; }
+    Rectangle {
+        x: root.on ? 25px : 9px;
+        y: 5px;
+        width: 8px;
+        height: 16px;
+        border-radius: 4px;
+        background: root.on ? Theme.on-accent : Theme.soft;
+        animate x { duration: Theme.smooth; easing: Ease.glide; }
+    }
+}
+
+export component Check inherits Rectangle {
+    in property <bool> on;
+    width: 18px;
+    height: 18px;
+    border-radius: 6px;
+    border-width: on ? 0px : 1.5px;
+    border-color: Theme.soft;
+    background: on ? Theme.accent : transparent;
+    if root.on: Icon {
+        source: @image-url("icons/check.svg");
+        tint: Theme.on-accent;
+        width: 16px;
+        height: 16px;
+    }
+}
+
+// A column title that sorts.
+export component HeaderCell inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> up;
+    in property <bool> right;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: "Sort by " + text;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        alignment: right ? end : start;
+        spacing: 2px;
+        Label {
+            text: root.text;
+            font-size: Theme.small;
+            color: root.on || touch.has-hover ? Theme.text : Theme.soft;
+        }
+        if root.on: VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 14px;
+                height: 14px;
+                source: root.up ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+            }
+        }
+    }
+}
+
+// The Loft folder, filled from the bottom like a drive.
+export component Face inherits Rectangle {
+    in property <float> value: 1;
+    in property <bool> warn;
+    // Eyes that wander while Loft works.
+    in property <bool> busy;
+    property <float> eye: 1;
+    property <length> look: busy && Theme.motion ? sin(mod(animation-tick() / 1ms, 2400) / 2400 * 360deg) * root.width * 0.05 : 0px;
+    animate eye { duration: 90ms; easing: ease-in-out; }
+    public function blink() {
+        if (Theme.motion) {
+            eye = 0.12;
+            open.running = true;
+        }
+    }
+    open := Timer {
+        interval: 110ms;
+        running: false;
+        triggered => {
+            root.eye = 1;
+            self.running = false;
+        }
+    }
+    height: self.width * 306 / 372;
+    Image { source: @image-url("icons/face-empty.svg"); width: 100%; height: 100%; }
+    Rectangle {
+        property <length> level: root.height * clamp(root.value, 0, 1);
+        y: parent.height - self.level;
+        height: self.level;
+        clip: true;
+        Image {
+            source: root.warn ? @image-url("icons/face-red.svg") : @image-url("icons/face-full.svg");
+            y: parent.level - root.height;
+            width: root.width;
+            height: root.height;
+        }
+    }
+    for i in 2: Rectangle {
+        property <length> tall: root.height * 0.314;
+        x: root.width * (i == 0 ? 0.269 : 0.602) + root.look;
+        width: root.width * 0.129;
+        height: max(self.width * 0.3, self.tall * root.eye);
+        y: root.height * 0.392 + (self.tall - self.height) / 2;
+        border-radius: self.width / 2;
+        background: Theme.window;
+    }
+}
+
+// Fades and lifts its content into place when it appears.
+export component Appear inherits Rectangle {
+    property <bool> shown;
+    property <length> lift: shown || !Theme.motion ? 0px : 8px;
+    opacity: shown || !Theme.motion ? 1 : 0;
+    animate opacity { duration: Theme.smooth; easing: ease-out; }
+    animate lift { duration: Theme.smooth; easing: Ease.glide; }
+    init => { shown = true; }
+    Rectangle {
+        y: root.lift;
+        width: 100%;
+        height: 100%;
+        @children
+    }
+}
+
+export component Empty inherits VerticalLayout {
+    in property <bool> busy;
+    in property <string> title;
+    in property <string> text;
+    alignment: center;
+    spacing: 8px;
+    HorizontalLayout {
+        alignment: center;
+        Face { width: 92px; busy: root.busy; }
+    }
+    Rectangle { height: 6px; }
+    Text { text: root.title; color: Theme.text; font-size: 19px; font-weight: 700; horizontal-alignment: center; }
+    if root.text != "": Text {
+        text: root.text;
+        color: Theme.soft;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    @children
+}
+
+// The big words at the top of a page.
+export component Headline inherits Text {
+    color: Theme.text;
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -0.8px;
+    vertical-alignment: center;
+}

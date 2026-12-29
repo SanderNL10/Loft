@@ -1,0 +1,14 @@
+//! Everything Loft does that is not user interface.
+
+pub mod cleanup;
+pub mod dupes;
+pub mod export;
+pub mod history;
+pub mod index;
+pub mod kinds;
+pub mod known;
+pub mod ops;
+pub mod scan;
+pub mod settings;
+pub mod treemap;
+pub mod updater;
