@@ -144,8 +144,10 @@ impl State {
             return self.fail("This is no longer in Recently Deleted.");
         };
         self.removing = true;
+        // Only this run of the app is sure about what it deleted itself.
+        let own = self.recent_nodes.contains_key(&id);
         std::thread::spawn(move || {
-            let (done, failed) = recent::restore(&batch);
+            let (done, failed) = recent::restore(&batch, own);
             ui(move |s| s.restored(&batch, &done, &failed));
         });
     }

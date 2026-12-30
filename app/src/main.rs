@@ -118,6 +118,7 @@ fn run(window: MainWindow, args: Args) -> Result<(), slint::PlatformError> {
     app.set_update_text("Check for a newer version.".into());
     state.show_changes(&updater::current_version_changelog());
     state.load_volumes();
+    state.load_programs();
     if !shooting {
         state.load_recent();
         install::register();

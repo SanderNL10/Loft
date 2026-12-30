@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.0
+
+### New
+- **Delete almost anything:** Loft no longer refuses files of Windows, drivers and boot files. It warns that your PC may stop working, and the Delete button works after 10 seconds
+- **Names of programs:** Loft reads what is installed and says what a folder belongs to, such as "Part of Counter-Strike 2, a Steam game", with where to uninstall it. It knows Steam, Epic, Xbox, GOG, EA, Ubisoft, Riot, the Microsoft Store and installed programs
+- **Looks inside files:** Shows the name and maker of a program file, and what a file without a familiar ending really is
+- **Program data:** Tells settings from caches in AppData, and names the program they belong to
+- **More on Cleanup:** Finds caches of browsers and apps, build files of Rust, Unity, Python and web projects, and leftovers of drivers and Windows upgrades
+- **More file types:** Over 140 more file endings, and games and programs have their own folder icon
+- **Only copies:** Warns about what you cannot get back: password databases, virtual disks, Outlook mail, SSH keys and crypto wallets
+
+### Changed
+- **Program Files:** You can delete what is in it. Loft says how to uninstall it properly first
+- **Recycle Bin:** What does not fit no longer stops the rest. Loft asks about it afterwards
+- **Main folders:** Drives, and folders such as Windows, System32, Users and Program Files themselves, still cannot be deleted. What is in them can
+
+### Fixed
+- **Changed files:** A file that a program wrote to after the scan can be deleted. Duplicates are still checked strictly
+- **Locked by permissions:** As administrator, Delete permanently also works on files that Windows keeps everyone out of. Without those rights, Loft offers to restart as administrator
+- **In use:** Loft names the program that has the file open
+- **Partly locked:** Delete permanently removes everything else in it and says how many items are left
+- **Difficult names:** Very long paths, read-only files, and names that end in a dot or a space can be deleted permanently
+- **Missing button:** Move to Recycle Bin was hidden for some folders, such as `.git`
+
 ## 1.0.2
 
 ### Fixed

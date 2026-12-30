@@ -66,6 +66,18 @@ fn visit(s: &mut State, page: &str) {
             s.select_row(0, false, false);
             s.act(Action::Recycle);
         }
+        // The question about a file of Windows, without anything behind it.
+        "warning" | "warning-over" => {
+            let mut dialog = crate::actions::DialogText {
+                title: "Delete “notepad.exe” permanently?".into(),
+                text: "Part of Windows. 352 KB in 1 file. This cannot be undone.".into(),
+                path: r"C:\Windows\notepad.exe".into(),
+                button: "Delete",
+                ..Default::default()
+            };
+            dialog.warn();
+            s.show_dialog(&dialog);
+        }
         _ => {}
     }
 }
@@ -81,7 +93,8 @@ pub fn take(window: &MainWindow, out: PathBuf, page: String) -> Timer {
         // The one page that must not wait for the scan to end.
         let now = page == "scanning" && started.elapsed() > SETTLE;
         let late = now || started.elapsed() > GIVE_UP;
-        if with(|s| s.idle()) != Some(true) && !late {
+        let counting = page == "warning-over" && with(|s| s.app().get_dialog_wait() > 0) == Some(true);
+        if (counting || with(|s| s.idle()) != Some(true)) && !late {
             quiet.set(None);
             return;
         }

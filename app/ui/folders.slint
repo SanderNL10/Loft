@@ -264,7 +264,7 @@ component SelectionCard inherits Rectangle {
             padding-top: 4px;
             spacing: 6px;
             if App.selection-single: Button { text: "Show in Explorer"; clicked => { App.act(Action.reveal); } }
-            if !App.known-keep && App.selection-locked == "": Button { text: "Move to Recycle Bin"; clicked => { App.act(Action.recycle); } }
+            if App.selection-locked == "": Button { text: "Move to Recycle Bin"; clicked => { App.act(Action.recycle); } }
         }
     }
 }

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use loft_core::index::{Index, NodeId, flags};
-use loft_core::kinds::{Kind, folder_icon};
+use loft_core::kinds::{Kind, folder_icon, folder_icon_in};
 use slint::Image;
 
 macro_rules! drawings {
@@ -46,7 +46,9 @@ pub fn of(index: &Index, id: NodeId, open: bool) -> Image {
     if !index.is_folder(id) {
         return file(index, index.ext(id));
     }
-    match folder_icon(&index.name(id).to_lowercase()) {
+    let name = |id| index.name(id).to_lowercase();
+    let above = index.parent(id);
+    match folder_icon_in(&name(id), [&name(above), &name(index.parent(above))]) {
         "folder" if open => drawing("dir-folder-open"),
         name => drawing(&format!("dir-{name}")),
     }

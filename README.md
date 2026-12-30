@@ -42,7 +42,7 @@ Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live a
 - **Grew since:** scan the same drive again on a later day and Loft shows which folders grew
 
 **Understand it**
-- **What is this:** a plain answer for well-known large files and folders, such as `hiberfil.sys`, `WinSxS` or `node_modules`, and whether they can go
+- **What is this:** which program or game a folder belongs to and where to uninstall it, and a plain answer for well-known files and folders, such as `hiberfil.sys`, `WinSxS` or `node_modules`
 - **Largest files**, sorted by size, date or name
 - **Duplicates**, found by their content and not only by name
 - **Search** by name, path, type (`.mp4`) or size (`>1gb`)
@@ -51,6 +51,7 @@ Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live a
 - **Cleanup** empties the Recycle Bin and old temporary files, and lists large leftovers worth a look
 - **Delete Contents** empties a folder and keeps the folder itself
 - **Undo** after every delete, and **Recently Deleted** to restore things from the Recycle Bin later
+- **Stubborn files:** names the program that has a file open, and as administrator deletes what permissions lock out
 - Move to the Recycle Bin or delete, open, show in Explorer, open in Terminal, copy the path, export to CSV
 
 **Every drive**
@@ -75,8 +76,8 @@ Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live a
 ## Safe by default
 
 - Loft always asks before it removes something, and uses the Recycle Bin unless you choose otherwise.
-- Windows, Program Files and boot files cannot be deleted from the app.
-- A file that changed since the scan is left alone. A folder goes with everything that is in it at that moment.
+- Files that Windows needs get a clear warning, and the Delete button works after 10 seconds. Whole drives, and folders such as Windows, System32, Users and Program Files themselves, cannot be deleted from the app.
+- A duplicate that changed since the scan is left alone. A folder goes with everything that is in it at that moment.
 - Loft goes online only to check for a new version on SourceForge. It installs one only when you click Update, after verifying its SHA-256 checksum. You can turn the check off in Settings.
 
 ---

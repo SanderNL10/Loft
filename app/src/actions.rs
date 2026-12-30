@@ -12,7 +12,8 @@ use loft_core::cleanup::PlaceId;
 use loft_core::export;
 use loft_core::index::{Index, NodeId, ROOT, flags};
 use loft_core::known::{self, Verdict};
-use loft_core::ops::{self, Expect, Removal};
+use loft_core::ops::{self, Expect, Guard, Removal};
+use loft_core::programs::Programs;
 use loft_core::recent::{Batch, Item};
 use slint::platform::Key;
 use windows::Win32::Foundation::HANDLE;
@@ -108,17 +109,36 @@ pub fn title(index: &Index, ids: &[NodeId]) -> String {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct DialogText {
     pub title: String,
     pub text: String,
     pub path: String,
     pub button: &'static str,
     pub danger: bool,
+    /// Seconds before the button works.
+    pub wait: u32,
+}
+
+/// Time to read the warning about something Windows needs.
+pub const WAIT: u32 = 10;
+
+impl DialogText {
+    /// Makes this the question about things that Windows needs.
+    pub fn warn(&mut self) {
+        self.text = format!(
+            "Windows needs this. Without it your PC may not work or start anymore, and you may have to install Windows again. {}",
+            self.text
+        );
+        self.danger = true;
+        self.wait = WAIT;
+    }
 }
 
 pub struct RemovalPlan {
     pub how: Removal,
+    /// Windows needs some of it, and the question says so.
+    pub careful: bool,
     /// `None` for what is newer than the scan.
     pub ids: Vec<Option<NodeId>>,
     pub items: Vec<Expect>,
@@ -134,18 +154,35 @@ pub fn advice(verdict: Verdict) -> &'static str {
         Verdict::Safe => "Safe to delete",
         Verdict::Setting => "Remove it the proper way",
         Verdict::Leave => "Leave this alone",
+        Verdict::About => "",
     }
 }
 
 /// The question to ask. `no_bin` means the user wanted the Recycle Bin but it cannot take these.
-pub fn removal_text(index: &Index, ids: &[NodeId], paths: &[PathBuf], how: Removal, no_bin: bool) -> DialogText {
+pub fn removal_text(
+    index: &Index,
+    ids: &[NodeId],
+    paths: &[PathBuf],
+    how: Removal,
+    no_bin: bool,
+    programs: &Programs,
+) -> DialogText {
     let (mut size, mut files) = (0u64, 0u64);
     for &id in ids {
         size = size.saturating_add(index.weight(id));
         files += u64::from(index.files(id));
     }
-    let warning = paths.iter().filter_map(|p| known::about(p)).find(|k| k.verdict != Verdict::Safe);
-    let warning = warning.map_or(String::new(), |k| format!("{}. {} ", advice(k.verdict), k.text));
+    let known = ids.iter().filter_map(|&id| known::explain(index, id, programs));
+    // The most serious one, when there are more.
+    let warning = known.filter(|k| k.verdict != Verdict::Safe).min_by_key(|k| match k.verdict {
+        Verdict::Leave => 0,
+        Verdict::Setting => 1,
+        _ => 2,
+    });
+    let warning = warning.map_or(String::new(), |k| match advice(k.verdict) {
+        "" => format!("{} ", k.text),
+        advice => format!("{advice}. {} ", k.text),
+    });
     let amount = format!("{warning}{} in {}.", format::size(size), format::plural(files, "file"));
     let mut path: Vec<String> = paths.iter().take(3).map(|p| p.to_string_lossy().into_owned()).collect();
     if paths.len() > 3 {
@@ -162,6 +199,7 @@ pub fn removal_text(index: &Index, ids: &[NodeId], paths: &[PathBuf], how: Remov
                 path,
                 button: "Move to Recycle Bin",
                 danger: false,
+                wait: 0,
             }
         }
         Removal::Permanent => {
@@ -172,6 +210,7 @@ pub fn removal_text(index: &Index, ids: &[NodeId], paths: &[PathBuf], how: Remov
                 path,
                 button: "Delete",
                 danger: true,
+                wait: 0,
             }
         }
     }
@@ -201,47 +240,72 @@ pub fn live_file(path: &Path) -> Option<LiveFile> {
     })
 }
 
-/// What the scan saw of one entry, for the check right before it is removed.
-fn expect(index: &Index, id: NodeId) -> Result<Expect, String> {
+/// Whether Windows needs it, or why it can never go.
+fn careful(path: &Path) -> Result<bool, String> {
+    match ops::guard(path) {
+        Some((Guard::Never, why)) => Err(why.to_string()),
+        found => Ok(found.is_some_and(|(guard, _)| guard == Guard::Careful)),
+    }
+}
+
+/// What an entry is now, for the check right before it is removed. The user chose it by its name, so a file that
+/// was written to since the scan still counts. With `scanned` it does not: a duplicate is only one if nothing changed.
+fn expect(index: &Index, id: NodeId, scanned: bool) -> Result<Expect, String> {
     let Some(path) = index.path(id) else {
         return Err(format!("“{}” is not a real file, so it cannot be removed", index.name(id)));
     };
-    if let Some(reason) = ops::blocked_reason(&path) {
-        return Err(reason.to_string());
-    }
     let is_dir = index.is_folder(id);
     let (mut size, mut modified) = (index.size(id), index.modified(id));
     // Windows updates size and time per name, so what the scan saw of a file with several names may be old.
     if !is_dir {
         let live = live_file(&path);
-        if index.has(id, flags::HARD_LINK) || live.is_some_and(|l| l.links > 1) {
-            let live = live.ok_or("It is no longer there")?;
-            (size, modified) = (live.size, live.modified);
+        let several = index.has(id, flags::HARD_LINK) || live.is_some_and(|l| l.links > 1);
+        match live {
+            Some(live) if several || !scanned => (size, modified) = (live.size, live.modified),
+            None if several => return Err("It is no longer there".into()),
+            _ => {}
         }
     }
     Ok(Expect { path, root: index.root_path().into(), is_dir, size, modified })
 }
 
 /// Checks the chosen entries and writes the question. Touches the disk, so it belongs on a worker.
-pub fn plan_removal(index: &Index, ids: Vec<NodeId>, how: Removal) -> Result<RemovalPlan, String> {
-    let items = ids.iter().map(|&id| expect(index, id)).collect::<Result<Vec<_>, _>>()?;
+pub fn plan_removal(
+    index: &Index,
+    programs: &Programs,
+    ids: Vec<NodeId>,
+    how: Removal,
+    scanned: bool,
+) -> Result<RemovalPlan, String> {
+    let items = ids.iter().map(|&id| expect(index, id, scanned)).collect::<Result<Vec<_>, _>>()?;
     if items.is_empty() {
         return Err("Nothing is selected".into());
     }
-    let actual = possible(&items, how)?;
+    let mut needed = false;
+    for item in &items {
+        needed |= careful(&item.path)?;
+    }
+    let (actual, partly) = possible(&items, how);
     let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
-    let dialog = removal_text(index, &ids, &paths, actual, actual != how);
+    let mut dialog = removal_text(index, &ids, &paths, actual, actual != how, programs);
+    if partly {
+        dialog.text += PARTLY;
+    }
+    if needed {
+        dialog.warn();
+    }
     let name = match &ids[..] {
         [id] => index.name(*id),
         _ => format::plural(ids.len() as u64, "item"),
     };
     let place = paths[0].parent().map_or_else(String::new, |p| p.to_string_lossy().into_owned());
-    Ok(RemovalPlan { how: actual, ids: ids.into_iter().map(Some).collect(), items, name, place, dialog })
+    Ok(RemovalPlan { how: actual, careful: needed, ids: ids.into_iter().map(Some).collect(), items, name, place, dialog })
 }
 
 /// Everything that is in the folder right now, but not the folder itself. Belongs on a worker.
-pub fn plan_contents(index: &Index, folder: NodeId, how: Removal) -> Result<RemovalPlan, String> {
-    let itself = expect(index, folder)?;
+pub fn plan_contents(index: &Index, programs: &Programs, folder: NodeId, how: Removal) -> Result<RemovalPlan, String> {
+    let itself = expect(index, folder, false)?;
+    let mut needed = careful(&itself.path)?;
     if !itself.is_dir || index.has(folder, flags::LINK) {
         return Err("This is not a folder".into());
     }
@@ -251,9 +315,8 @@ pub fn plan_contents(index: &Index, folder: NodeId, how: Removal) -> Result<Remo
     for entry in fs::read_dir(&itself.path).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let path = entry.path();
-        if let Some(reason) = ops::blocked_reason(&path) {
-            return Err(format!("“{}” cannot be deleted. {reason}", entry.file_name().to_string_lossy()));
-        }
+        needed |= careful(&path)
+            .map_err(|why| format!("“{}” cannot be deleted. {why}", entry.file_name().to_string_lossy()))?;
         // Not from the listing, which can be behind for files with several names.
         let meta = fs::symlink_metadata(&path).map_err(unreadable)?;
         ids.push(known.get(entry.file_name().as_os_str()).copied());
@@ -268,37 +331,96 @@ pub fn plan_contents(index: &Index, folder: NodeId, how: Removal) -> Result<Remo
     if items.is_empty() {
         return Err("This folder is already empty".into());
     }
-    let actual = possible(&items, how)?;
-    let mut dialog = removal_text(index, &[folder], std::slice::from_ref(&itself.path), actual, actual != how);
+    let (actual, partly) = possible(&items, how);
+    let mut dialog = removal_text(index, &[folder], std::slice::from_ref(&itself.path), actual, actual != how, programs);
     let name = index.name(folder);
     dialog.title = match actual {
         Removal::Recycle => format!("Move everything in “{name}” to the Recycle Bin?"),
         Removal::Permanent => format!("Delete everything in “{name}” permanently?"),
     };
+    if partly {
+        dialog.text += PARTLY;
+    }
     dialog.text += " The folder itself stays.";
+    if needed {
+        dialog.warn();
+    }
     let place = itself.path.to_string_lossy().into_owned();
-    Ok(RemovalPlan { how: actual, ids, items, name: format!("Contents of {name}"), place, dialog })
+    Ok(RemovalPlan { how: actual, careful: needed, ids, items, name: format!("Contents of {name}"), place, dialog })
 }
 
-/// The Recycle Bin if it can take all of these, else for good.
-fn possible(items: &[Expect], how: Removal) -> Result<Removal, String> {
+const PARTLY: &str = " The Recycle Bin cannot take all of it. Loft asks about the rest afterwards.";
+
+/// The Recycle Bin if it can take any of these, else for good. Also whether it takes only a part.
+fn possible(items: &[Expect], how: Removal) -> (Removal, bool) {
     if how == Removal::Recycle {
         let mut taken = 0;
         let refused = items.iter().filter(|i| !ops::can_recycle(&i.path, &mut taken)).count();
         if refused == items.len() {
-            return Ok(Removal::Permanent);
-        } else if refused > 0 {
-            // Offering to delete all of them would destroy what could have been recycled.
-            return Err("The Recycle Bin cannot take all of these together. Select fewer at a time.".into());
+            return (Removal::Permanent, false);
         }
+        return (how, refused > 0);
     }
-    Ok(how)
+    (how, false)
+}
+
+/// Asks to delete for good what the Recycle Bin did not take. `None` when that would not help either.
+fn plan_rest(plan: &RemovalPlan, failed: &[(PathBuf, String)]) -> Option<RemovalPlan> {
+    if plan.how != Removal::Recycle {
+        return None;
+    }
+    let stuck: HashMap<&PathBuf, &String> =
+        failed.iter().filter(|(_, why)| ops::can_force(why)).map(|(path, why)| (path, why)).collect();
+    let (ids, items): (Vec<_>, Vec<_>) =
+        plan.ids.iter().zip(&plan.items).filter(|(_, i)| stuck.contains_key(&i.path)).map(|(id, i)| (*id, i.clone())).unzip();
+    let first = items.first()?;
+    let name = match items.len() {
+        1 => first.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        n => format::plural(n as u64, "item"),
+    };
+    let mut path: Vec<String> = items.iter().take(3).map(|i| i.path.to_string_lossy().into_owned()).collect();
+    if items.len() > 3 {
+        path[2] = format!("and {} more", format::count(items.len() as u64 - 2));
+    }
+    let why = stuck[&first.path].trim_end_matches('.');
+    let mut dialog = DialogText {
+        title: if items.len() == 1 { format!("Delete “{name}” permanently?") } else { format!("Delete {name} permanently?") },
+        text: format!("The Recycle Bin did not work for this. {why}. Loft can delete it permanently instead. This cannot be undone."),
+        path: path.join("\n"),
+        button: "Delete",
+        danger: true,
+        wait: 0,
+    };
+    if plan.careful {
+        dialog.warn();
+    }
+    let place = plan.place.clone();
+    Some(RemovalPlan { how: Removal::Permanent, careful: plan.careful, ids, items, name, place, dialog })
 }
 
 /// What the open dialog will do.
 pub enum Pending {
     Remove { plan: Box<RemovalPlan>, epoch: u64 },
     Clean(PlaceId),
+    /// Starts Loft again with the rights to delete.
+    Elevate,
+}
+
+/// Every second one less, as long as the same question is open.
+fn count_down(turn: u64) {
+    slint::Timer::single_shot(Duration::from_secs(1), move || {
+        with(|s| {
+            let app = s.app();
+            if turn != s.dialog_turn || !app.get_dialog_open() {
+                return;
+            }
+            let left = app.get_dialog_wait() - 1;
+            app.set_dialog_wait(left.max(0));
+            if left > 0 {
+                count_down(turn);
+            }
+        });
+    });
 }
 
 impl State {
@@ -315,7 +437,7 @@ impl State {
             Action::Delete => self.remove_selected(Removal::Permanent),
             Action::DeleteContents => {
                 if let Some(id) = single.filter(|&id| index.is_folder(id)) {
-                    self.ask(move |index| plan_contents(index, id, Removal::Recycle));
+                    self.ask(move |index, programs| plan_contents(index, programs, id, Removal::Recycle));
                 }
             }
             Action::Rescan => self.rescan(),
@@ -389,16 +511,16 @@ impl State {
 
     /// Checks on a worker, then asks. `kept` are duplicate copies that must still exist.
     pub fn ask_removal(&mut self, ids: Vec<NodeId>, how: Removal, kept: Vec<NodeId>) {
-        self.ask(move |index| {
+        self.ask(move |index, programs| {
             if kept.iter().all(|&id| lists::still_there(index, id)) {
-                plan_removal(index, ids, how)
+                plan_removal(index, programs, ids, how, !kept.is_empty())
             } else {
                 Err("A copy that would stay has changed. Find duplicates again.".into())
             }
         });
     }
 
-    fn ask(&mut self, plan: impl FnOnce(&Index) -> Result<RemovalPlan, String> + Send + 'static) {
+    fn ask(&mut self, plan: impl FnOnce(&Index, &Programs) -> Result<RemovalPlan, String> + Send + 'static) {
         let Some(index) = self.index.clone() else { return };
         if self.removing {
             return self.toast("Still removing. Try again in a moment.");
@@ -414,8 +536,9 @@ impl State {
                 }
             });
         });
+        let programs = self.programs.clone();
         std::thread::spawn(move || {
-            let plan = win::with_com(|| plan(&index));
+            let plan = win::with_com(|| plan(&index, &programs));
             drop(index);
             ui(move |s| {
                 if generation != s.dialog_gen || epoch != s.epoch {
@@ -440,17 +563,28 @@ impl State {
         app.set_dialog_path(dialog.path.as_str().into());
         app.set_dialog_button(dialog.button.into());
         app.set_dialog_danger(dialog.danger);
+        app.set_dialog_wait(dialog.wait as i32);
+        app.set_dialog_warning(dialog.wait > 0);
         app.set_dialog_open(true);
-        sound::play(Sound::Notice);
+        self.dialog_turn += 1;
+        if dialog.wait > 0 {
+            count_down(self.dialog_turn);
+        }
+        sound::play(if dialog.wait > 0 { Sound::Alert } else { Sound::Notice });
     }
 
     pub fn dialog_done(&mut self, accepted: bool) {
+        // The button is off until then, but this is what counts.
+        if accepted && self.app().get_dialog_wait() > 0 {
+            return;
+        }
         self.app().set_dialog_open(false);
         self.win.invoke_focus_content();
         let pending = self.pending.take();
         match pending.filter(|_| accepted) {
             Some(Pending::Remove { plan, epoch }) if epoch == self.epoch => self.run_removal(*plan),
             Some(Pending::Clean(id)) => self.run_clean(id),
+            Some(Pending::Elevate) => self.restart_elevated(self.root.clone(), false),
             _ => {}
         }
     }
@@ -459,7 +593,7 @@ impl State {
         self.removing = true;
         let (scan_id, owner) = (self.scan_id, win::hwnd());
         std::thread::spawn(move || {
-            let result = ops::remove(&plan.items, plan.how, owner);
+            let result = ops::remove(&plan.items, plan.how, plan.careful, owner);
             ui(move |s| s.removed(scan_id, plan, result));
         });
     }
@@ -470,6 +604,12 @@ impl State {
             Ok(removed) => removed,
             Err(why) => return self.fail(&why),
         };
+        let rest = plan_rest(&plan, &removed.failed);
+        let locked = removed.failed.iter().any(|(_, why)| why == ops::NEEDS_ADMIN);
+        // After this message, because changing the scan result closes the questions about the old one.
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            with(|s| s.ask_about_rest(scan_id, rest, locked));
+        });
         let index = self.index.as_ref().filter(|_| scan_id == self.scan_id);
         let planned: HashMap<&PathBuf, (Option<NodeId>, u64)> =
             plan.ids.iter().zip(&plan.items).map(|(&id, item)| (&item.path, (id, item.size))).collect();
@@ -522,6 +662,37 @@ impl State {
             self.selection.borrow_mut().focus = next;
             self.refresh_focus();
         }
+    }
+
+    /// What can still be done about something that was not removed.
+    fn ask_about_rest(&mut self, scan_id: u64, rest: Option<RemovalPlan>, locked: bool) {
+        if scan_id != self.scan_id || self.index.is_none() || self.app().get_dialog_open() || self.scan.is_some() {
+            return;
+        }
+        let (dialog, pending) = if locked && !self.elevated && self.rights_help(&self.root) {
+            let dialog = DialogText {
+                title: "Restart Loft as administrator?".into(),
+                text: "Windows only lets an administrator delete this. Loft starts again with those rights and scans the same place, so you can delete it there.".into(),
+                path: String::new(),
+                button: "Restart",
+                danger: false,
+                wait: 0,
+            };
+            (dialog, Pending::Elevate)
+        } else if let Some(mut plan) = rest {
+            let dialog = std::mem::replace(&mut plan.dialog, DialogText::default());
+            (dialog, Pending::Remove { plan: Box::new(plan), epoch: self.epoch })
+        } else {
+            return;
+        };
+        self.dialog_gen += 1;
+        self.planning = false;
+        // The question repeats why, but Undo for the part that did go must stay.
+        if self.app().get_toast_undo() == 0 {
+            self.app().set_toast(Default::default());
+        }
+        self.pending = Some(pending);
+        self.show_dialog(&dialog);
     }
 
     /// Changes the scan result in place.
@@ -749,19 +920,79 @@ mod tests {
         let known = b.add(id, "known.txt".as_ref(), meta(0));
         let beside = b.add(ROOT, "beside.txt".as_ref(), meta(0));
         let index = b.finish();
-        assert!(plan_contents(&index, beside, Removal::Permanent).is_err(), "only for folders");
+        let programs = Programs::default();
+        assert!(plan_contents(&index, &programs, beside, Removal::Permanent).is_err(), "only for folders");
 
-        let plan = plan_contents(&index, id, Removal::Permanent).unwrap();
+        let plan = plan_contents(&index, &programs, id, Removal::Permanent).unwrap();
         // The scan did not know "sub" yet.
         assert_eq!((plan.items.len(), plan.ids.iter().flatten().collect::<Vec<_>>()), (2, vec![&known]));
         assert!(plan.items.iter().all(|i| i.path.parent() == Some(&folder)));
         assert_eq!(plan.name, "Contents of keep me");
         assert!(plan.dialog.title.contains("everything in") && plan.dialog.text.ends_with("The folder itself stays."));
-        let removed = ops::remove(&plan.items, plan.how, 0).unwrap();
+        let removed = ops::remove(&plan.items, plan.how, plan.careful, 0).unwrap();
         assert_eq!((removed.done.len(), removed.failed.len()), (2, 0));
         assert!(folder.is_dir() && fs::read_dir(&folder).unwrap().next().is_none() && root.join("beside.txt").exists());
-        assert_eq!(plan_contents(&index, id, Removal::Recycle).err().unwrap(), "This folder is already empty");
+        assert_eq!(plan_contents(&index, &programs, id, Removal::Recycle).err().unwrap(), "This folder is already empty");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_written_to_since_the_scan_can_go_unless_it_is_a_duplicate() {
+        use loft_core::index::{IndexBuilder, Meta};
+        let root = std::env::temp_dir().join(format!("loft_written_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("app.log"), b"more than before").unwrap();
+        let mut b = IndexBuilder::new(root.clone());
+        let id = b.add(ROOT, "app.log".as_ref(), Meta { size: 1, on_disk: 1, ..Meta::default() });
+        let index = b.finish();
+        let remove = |scanned| {
+            let plan = plan_removal(&index, &Programs::default(), vec![id], Removal::Permanent, scanned).unwrap();
+            assert!(!plan.careful && plan.dialog.wait == 0);
+            ops::remove(&plan.items, plan.how, plan.careful, 0).unwrap()
+        };
+        assert_eq!(remove(true).failed.len(), 1);
+        assert_eq!(remove(false).failed, []);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_files_need_a_warning_and_time() {
+        use loft_core::index::{IndexBuilder, Meta};
+        let windows = PathBuf::from(std::env::var("SystemRoot").unwrap());
+        let mut b = IndexBuilder::new(windows.parent().unwrap().into());
+        let folder = b.add(ROOT, windows.file_name().unwrap(), Meta { flags: flags::FOLDER, ..Meta::default() });
+        let notepad = b.add(folder, "notepad.exe".as_ref(), Meta { size: 1, on_disk: 1, ..Meta::default() });
+        let index = b.finish();
+        // Only asks. Nothing here is ever given to `remove`.
+        let plan = |id| plan_removal(&index, &Programs::default(), vec![id], Removal::Permanent, false);
+        let asked = plan(notepad).unwrap();
+        assert!(asked.careful && asked.dialog.danger && asked.dialog.wait == 10);
+        assert!(asked.dialog.text.starts_with("Windows needs this."));
+        assert_eq!(plan(folder).err().unwrap(), "Windows needs this");
+    }
+
+    #[test]
+    fn offers_to_delete_what_the_bin_refused() {
+        let item = |name: &str| Expect { path: PathBuf::from(r"D:\x").join(name), root: r"D:\x".into(), is_dir: false, size: 1, modified: 1 };
+        let mut plan = RemovalPlan {
+            how: Removal::Recycle,
+            careful: true,
+            ids: vec![Some(1), Some(2), Some(3)],
+            items: vec![item("a"), item("b"), item("c")],
+            name: "3 items".into(),
+            place: r"D:\x".into(),
+            dialog: DialogText::default(),
+        };
+        let failed = [
+            (item("a").path, "It is in use by Discord. Close it and try again".to_string()),
+            (item("c").path, "Windows does not allow it".to_string()),
+        ];
+        let rest = plan_rest(&plan, &failed).unwrap();
+        assert_eq!((rest.how, rest.ids, rest.items, rest.dialog.wait), (Removal::Permanent, vec![Some(3)], vec![item("c")], 10));
+        assert!(plan_rest(&plan, &failed[..1]).is_none());
+        // Never asks twice.
+        plan.how = Removal::Permanent;
+        assert!(plan_rest(&plan, &failed).is_none());
     }
 
     #[test]
@@ -781,15 +1012,16 @@ mod tests {
     fn questions_say_what_happens() {
         let (index, [b, _, _, a, _]) = sample();
         let path = PathBuf::from(r"C:\t\b");
-        let ask = removal_text(&index, &[b], std::slice::from_ref(&path), Removal::Recycle, false);
+        let programs = Programs::default();
+        let ask = removal_text(&index, &[b], std::slice::from_ref(&path), Removal::Recycle, false, &programs);
         assert_eq!(ask.title, "Move “b” to the Recycle Bin?");
         assert_eq!(ask.text, "400 bytes in 2 files. You can restore it from the Recycle Bin.");
         assert!(!ask.danger);
-        let ask = removal_text(&index, &[b], std::slice::from_ref(&path), Removal::Permanent, false);
+        let ask = removal_text(&index, &[b], std::slice::from_ref(&path), Removal::Permanent, false, &programs);
         assert_eq!((ask.title.as_str(), ask.button, ask.danger), ("Delete “b” permanently?", "Delete", true));
         assert_eq!(ask.text, "400 bytes in 2 files. This cannot be undone.");
         let many = vec![path; 5];
-        let ask = removal_text(&index, &[b, a], &many, Removal::Permanent, true);
+        let ask = removal_text(&index, &[b, a], &many, Removal::Permanent, true, &programs);
         assert!(ask.text.starts_with("The Recycle Bin cannot take this") && ask.text.ends_with("undone."));
         assert!(ask.path.ends_with("and 3 more"));
     }

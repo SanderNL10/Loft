@@ -16,7 +16,8 @@ use loft_core::history::{self, Grown};
 use loft_core::ops;
 use loft_core::recent::Batch;
 use loft_core::kinds::{KINDS, Kind};
-use loft_core::known;
+use loft_core::{identify, known};
+use loft_core::programs::Programs;
 use loft_core::treemap::Highlight;
 use loft_core::scan::{self, Event, Progress, Scan, ScanError, ScanResult, Volume, VolumeKind};
 use loft_core::settings::{self, Settings};
@@ -123,6 +124,12 @@ pub struct State {
     pub planning: bool,
     pub removing: bool,
     pub dialog_gen: u64,
+    /// Changes with every question that is shown.
+    pub dialog_turn: u64,
+
+    /// What is installed on this PC, empty until it is read.
+    pub programs: Arc<Programs>,
+    look_gen: u64,
 
     pub update: Option<ReleaseInfo>,
     pub staged: Option<PathBuf>,
@@ -194,6 +201,9 @@ impl State {
             planning: false,
             removing: false,
             dialog_gen: 0,
+            dialog_turn: 0,
+            programs: Arc::default(),
+            look_gen: 0,
             update: None,
             staged: None,
             recent: Vec::new(),
@@ -776,6 +786,34 @@ impl State {
         self.app().set_focus_row(row.map_or(-1, |r| r as i32));
     }
 
+    pub fn load_programs(&mut self) {
+        std::thread::spawn(|| {
+            let programs = Arc::new(Programs::load());
+            ui(move |s| {
+                s.programs = programs;
+                s.selection_edit(|_| {});
+                if s.app().get_page() == Page::Cleanup {
+                    s.find_spare();
+                }
+            });
+        });
+    }
+
+    /// Adds what a single file says about itself, once it is read.
+    fn look_inside(&mut self, path: PathBuf) {
+        let turn = self.look_gen;
+        std::thread::spawn(move || {
+            let Some(found) = identify::look_inside(&path) else { return };
+            ui(move |s| {
+                if turn == s.look_gen {
+                    let app = s.app();
+                    let known = app.get_known_text();
+                    app.set_known_text(if known.is_empty() { found } else { format!("{found} {known}") }.into());
+                }
+            });
+        });
+    }
+
     /// Changes the selection and updates everything that shows it.
     pub fn selection_edit(&mut self, change: impl FnOnce(&mut Selection)) {
         let before = self.selection.borrow().set.clone();
@@ -797,20 +835,35 @@ impl State {
         let folder = ids.len() == 1 && index.is_some_and(|i| i.is_folder(ids[0]) && !i.has(ids[0], flags::LINK));
         app.set_selection_folder(folder);
         let known = match (&ids[..], index) {
-            ([id], Some(i)) => i.path(*id).and_then(|p| known::about(&p)),
+            ([id], Some(i)) => known::explain(i, *id, &self.programs),
             _ => None,
         };
         let missing = index.is_some_and(|i| ids.len() == 1 && i.has(ids[0], flags::SYNTHETIC));
-        app.set_known_title(known.map_or("", |k| actions::advice(k.verdict)).into());
-        app.set_known_text(if missing { MISSING_SPACE } else { known.map_or("", |k| k.text) }.into());
         let one = index.filter(|_| ids.len() == 1);
         app.set_selection_detail(one.map_or_else(String::new, |i| crate::map::describe(i, ids[0])).into());
         let path = one.and_then(|i| i.path(ids[0]));
-        let locked = path.as_deref().and_then(ops::blocked_by_name()).unwrap_or_default();
+        let guard = path.as_deref().and_then(ops::guard_by_name());
+        let locked = guard.filter(|g| g.0 == ops::Guard::Never).map_or("", |g| g.1);
         app.set_selection_locked(locked.into());
+        let careful = guard.is_some_and(|g| g.0 == ops::Guard::Careful);
+        let title = known.as_ref().map_or("", |k| actions::advice(k.verdict));
+        app.set_known_title(if careful && title.is_empty() { "Windows needs this" } else { title }.into());
+        let text = match &known {
+            _ if missing => MISSING_SPACE.to_string(),
+            Some(known) => known.text.clone(),
+            None if careful => "You can delete it, but Windows or your apps may stop working.".to_string(),
+            None => String::new(),
+        };
+        app.set_known_text(text.into());
+        self.look_gen += 1;
+        let file = one.filter(|i| !i.is_folder(ids[0]) && !i.has(ids[0], flags::LINK | flags::CLOUD | flags::SYNTHETIC));
+        let look = path.clone().filter(|_| file.is_some());
         app.set_selection_path(path.map_or_else(String::new, |p| p.to_string_lossy().into_owned()).into());
         app.set_selection_icon(one.map_or_else(Default::default, |i| icons::of(i, ids[0], false)));
-        app.set_known_keep(known.is_some_and(|k| k.verdict == known::Verdict::Leave));
+        app.set_known_keep(careful || known.is_some_and(|k| k.verdict == known::Verdict::Leave));
+        if let Some(path) = look {
+            self.look_inside(path);
+        }
         self.refresh_focus();
         self.outline();
     }
@@ -915,23 +968,23 @@ impl State {
     /// Lists what can usually go, for the Cleanup page.
     pub fn find_spare(&mut self) {
         let Some(index) = self.index.clone().filter(|_| self.scan.is_none()) else { return };
-        let epoch = self.epoch;
+        let (epoch, programs) = (self.epoch, self.programs.clone());
         std::thread::spawn(move || {
-            let found = known::find(&index, SPARE_LEAST);
+            let found = known::find(&index, &programs, SPARE_LEAST);
             drop(index);
             ui(move |s| {
                 let Some(index) = s.index.as_ref().filter(|_| epoch == s.epoch) else { return };
                 let rows: Vec<SpareRow> = found
                     .iter()
                     .take(SPARE_MOST)
-                    .map(|&(id, known)| {
+                    .map(|&(id, ref known)| {
                         let parent = index.parent(id);
                         let name = index.name(id);
                         SpareRow {
                             id: id as i32,
                             // Many projects have the same folder, so the name alone says little.
                             name: if parent == ROOT { name } else { format!("{}\\{name}", index.name(parent)) }.into(),
-                            detail: known.text.into(),
+                            detail: known.text.as_str().into(),
                             size: format::size(index.weight(id)).into(),
                             icon: icons::of(index, id, false),
                         }

@@ -416,7 +416,7 @@ impl State {
 
     pub fn toggle_dupe(&mut self, id: i32) {
         let path = self.index.as_ref().and_then(|i| i.path(id as NodeId));
-        if let Some(why) = path.and_then(|p| ops::blocked_by_name()(&p)) {
+        if let Some((_, why)) = path.and_then(|p| ops::guard_by_name()(&p)).filter(|g| g.0 == ops::Guard::Never) {
             return self.fail(why);
         }
         match self.dupes.toggle(id as NodeId) {
@@ -427,7 +427,8 @@ impl State {
 
     pub fn pick_dupes(&mut self) {
         let Some(index) = &self.index else { return };
-        let blocked = ops::blocked_by_name();
+        // Programs and Windows keep copies on purpose, so only the user ticks those.
+        let blocked = ops::guard_by_name();
         self.dupes.pick_extra(|id| index.modified(id), |id| index.path(id).is_none_or(|p| blocked(&p).is_some()));
         self.sync_checks();
     }

@@ -131,6 +131,10 @@ export global App {
     in property <string> dialog-button;
     // Red button, only for what cannot be undone.
     in property <bool> dialog-danger;
+    // Seconds before the button works.
+    in property <int> dialog-wait;
+    // About something Windows needs.
+    in property <bool> dialog-warning;
     callback dialog-done(bool);
 
     in property <string> toast;

@@ -13,7 +13,11 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, E_ABORT, ERROR_CANCELLED, HANDLE, HWND};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, GetTokenInformation, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TokenElevation,
+};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -21,12 +25,15 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::RestartManager::{
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources, RmStartSession,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows::core::{GUID, HRESULT, PCWSTR, Ref, implement, w};
+use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, Ref, implement, w};
 
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_REPARSE: u32 = 0x400;
@@ -37,7 +44,7 @@ pub(crate) fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn from_wide(buf: &[u16]) -> OsString {
+pub(crate) fn from_wide(buf: &[u16]) -> OsString {
     OsString::from_wide(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())])
 }
 
@@ -60,7 +67,7 @@ pub(crate) fn is_exact_name(path: &Path) -> bool {
 }
 
 /// Lower-case parts with the drive or share first. `None` for anything that is not a full file path.
-fn parts(path: &Path) -> Option<Vec<String>> {
+pub(crate) fn parts(path: &Path) -> Option<Vec<String>> {
     let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let is_drive = |s: &str| s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
     let (root, rest) = if let Some(unc) = text.strip_prefix(r"\\?\unc\") {
@@ -156,24 +163,58 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// How much care deleting something takes. A later one is stricter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Guard {
+    /// Part of an installed program. It can go like anything else, but never by itself.
+    Program,
+    /// Windows or many programs need it. It goes only after a clear warning.
+    Careful,
+    /// A whole drive, or a folder that everything else is in.
+    Never,
+}
+
+pub type Guarded = (Guard, &'static str);
+
 struct Protected {
     path: PathBuf,
-    /// Everything inside is protected too, not only the folder.
-    contents: bool,
+    itself: Guard,
+    contents: Option<Guard>,
 }
 
 fn protected() -> Vec<Protected> {
+    use Guard::{Careful, Never, Program};
     let mut list = Vec::new();
-    let mut add = |path: Option<PathBuf>, contents| {
+    let mut add = |path: Option<PathBuf>, itself, contents| {
         if let Some(path) = path {
-            list.push(Protected { path, contents });
+            list.push(Protected { path, itself, contents });
         }
     };
-    for id in [&FOLDERID_Windows, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
-        add(known_folder(id), true);
+    let below = |id: &GUID, name: &str| known_folder(id).map(|p| p.join(name));
+    add(known_folder(&FOLDERID_Windows), Never, Some(Careful));
+    add(below(&FOLDERID_Windows, "System32"), Never, None);
+    let programs = [
+        known_folder(&FOLDERID_ProgramFiles),
+        known_folder(&FOLDERID_ProgramFilesX86),
+        std::env::var_os("ProgramW6432").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(Arm)").map(PathBuf::from),
+    ];
+    for folder in programs.into_iter().flatten() {
+        for name in [
+            "WindowsApps",
+            "ModifiableWindowsApps",
+            "Windows NT",
+            "Windows Defender",
+            "Windows Defender Advanced Threat Protection",
+            "Windows Security",
+            r"Common Files\microsoft shared",
+        ] {
+            add(Some(folder.join(name)), Careful, Some(Careful));
+        }
+        add(Some(folder), Never, Some(Program));
     }
-    for name in ["ProgramW6432", "ProgramFiles(Arm)"] {
-        add(std::env::var_os(name).map(PathBuf::from), true);
+    for name in ["Microsoft", "Package Cache"] {
+        add(below(&FOLDERID_ProgramData, name), Careful, Some(Careful));
     }
     for id in [
         &FOLDERID_ProgramData,
@@ -183,83 +224,96 @@ fn protected() -> Vec<Protected> {
         &FOLDERID_LocalAppData,
         &FOLDERID_LocalAppDataLow,
     ] {
-        add(known_folder(id), false);
+        add(known_folder(id), Never, None);
     }
-    add(known_folder(&FOLDERID_RoamingAppData).and_then(|p| p.parent().map(Path::to_path_buf)), false);
+    add(known_folder(&FOLDERID_RoamingAppData).and_then(|p| p.parent().map(Path::to_path_buf)), Never, None);
+    // What is in these can go, but Windows and its apps do not work without the folders.
+    add(below(&FOLDERID_LocalAppData, r"Microsoft\Windows"), Careful, None);
+    add(below(&FOLDERID_LocalAppData, "Packages"), Careful, None);
+    add(below(&FOLDERID_RoamingAppData, r"Microsoft\Windows"), Careful, None);
+    add(below(&FOLDERID_Profile, "NTUSER.DAT"), Careful, None);
     list
 }
 
 const SYSTEM_PLACE: &str = "Windows needs this";
 const HOLDS_SYSTEM: &str = "This holds folders that Windows needs";
+const PROGRAM_PLACE: &str = "This is part of an installed program";
 
-fn text_reason(path: &[String], guards: &[Protected]) -> Option<&'static str> {
+fn reason(guard: Guard) -> &'static str {
+    if guard == Guard::Program { PROGRAM_PLACE } else { SYSTEM_PLACE }
+}
+
+/// The strictest of two.
+fn stricter(a: Option<Guarded>, b: Option<Guarded>) -> Option<Guarded> {
+    if b.map(|b| b.0) > a.map(|a| a.0) { b } else { a }
+}
+
+fn text_guard(path: &[String], places: &[Protected]) -> Option<Guarded> {
     if path.len() < 2 {
-        return Some("A whole drive cannot be deleted");
+        return Some((Guard::Never, "A whole drive cannot be deleted"));
     }
+    let mut worst = None;
     if ["system volume information", "$recycle.bin", "recovery", "boot", "efi"].contains(&path[1].as_str())
         || path.len() == 2 && ["pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr"].contains(&path[1].as_str())
     {
-        return Some(SYSTEM_PLACE);
+        worst = Some((Guard::Careful, SYSTEM_PLACE));
     }
-    for guard in guards {
-        let Some(folder) = parts(&guard.path) else { continue };
-        if guard.contents && path.starts_with(&folder) {
-            return Some(SYSTEM_PLACE);
-        }
-        if folder.starts_with(path) {
-            return Some(if folder.len() == path.len() { SYSTEM_PLACE } else { HOLDS_SYSTEM });
-        }
+    for place in places {
+        let Some(folder) = parts(&place.path) else { continue };
+        let found = if folder.starts_with(path) {
+            Some((place.itself, if folder.len() == path.len() { SYSTEM_PLACE } else { HOLDS_SYSTEM }))
+        } else if path.starts_with(&folder) {
+            place.contents.map(|guard| (guard, reason(guard)))
+        } else {
+            None
+        };
+        worst = stricter(worst, found);
     }
     // Other accounts: their profile and AppData folders, but not what is in those.
-    let users = known_folder(&FOLDERID_UserProfiles).and_then(|p| parts(&p))?;
-    let below = path.strip_prefix(users.as_slice())?;
-    match below {
-        [_] => Some(SYSTEM_PLACE),
-        [_, data] if data == "appdata" => Some(SYSTEM_PLACE),
-        [_, data, kind] if data == "appdata" && ["local", "locallow", "roaming"].contains(&kind.as_str()) => {
-            Some(SYSTEM_PLACE)
-        }
-        _ => None,
-    }
+    let users = known_folder(&FOLDERID_UserProfiles).and_then(|p| parts(&p));
+    let below = users.as_ref().and_then(|users| path.strip_prefix(users.as_slice()));
+    let of_account = match below {
+        Some([_]) => true,
+        Some([_, data]) => data == "appdata",
+        Some([_, data, kind]) => data == "appdata" && ["local", "locallow", "roaming"].contains(&kind.as_str()),
+        _ => false,
+    };
+    stricter(worst, of_account.then_some((Guard::Careful, "This belongs to an account on this PC")))
 }
 
-/// The quick answer from the name alone, to decide what to offer. `blocked_reason` has the last word.
+/// The quick answer from the name alone, to decide what to offer. `guard` has the last word.
 /// Looks up the protected folders once, for long lists.
-pub fn blocked_by_name() -> impl Fn(&Path) -> Option<&'static str> {
-    let guards = protected();
-    move |path| text_reason(&parts(path)?, &guards)
+pub fn guard_by_name() -> impl Fn(&Path) -> Option<Guarded> {
+    let places = protected();
+    move |path| text_guard(&parts(path)?, &places)
 }
 
-/// Why this path may never be deleted, or `None`.
-pub fn blocked_reason(path: &Path) -> Option<&'static str> {
-    const UNCLEAR: &str = "This is not a full file path";
+/// How much care deleting this takes and why, or `None` for ordinary things.
+pub fn guard(path: &Path) -> Option<Guarded> {
+    const UNCLEAR: Guarded = (Guard::Never, "This is not a full file path");
     let Some(written) = parts(path) else { return Some(UNCLEAR) };
-    let guards = protected();
-    if let Some(reason) = text_reason(&written, &guards) {
-        return Some(reason);
-    }
+    let places = protected();
+    let mut worst = text_guard(&written, &places);
     let real = resolved(path);
     if let Some(real) = &real {
         let Some(real) = parts(real) else { return Some(UNCLEAR) };
-        if let Some(reason) = text_reason(&real, &guards) {
-            return Some(reason);
-        }
+        worst = stricter(worst, text_guard(&real, &places));
     }
     // Network and volume paths can spell a protected folder in ways text cannot show.
-    let ids: Vec<_> = guards.iter().filter_map(|g| Some((identity(&g.path, true)?, g))).collect();
+    let ids: Vec<_> = places.iter().filter_map(|p| Some((identity(&p.path, true)?, p))).collect();
     let own = identity(path, false);
-    if ids.iter().any(|(id, _)| Some(*id) == own) {
-        return Some(SYSTEM_PLACE);
+    for (_, place) in ids.iter().filter(|(id, _)| Some(*id) == own) {
+        worst = stricter(worst, Some((place.itself, SYSTEM_PLACE)));
     }
     for spelled in [Some(path), real.as_deref()].into_iter().flatten() {
         for above in spelled.ancestors().skip(1) {
-            let id = identity(above, true);
-            if id.is_some() && ids.iter().any(|(i, g)| g.contents && Some(*i) == id) {
-                return Some(SYSTEM_PLACE);
+            let Some(id) = identity(above, true) else { continue };
+            for guard in ids.iter().filter(|(i, _)| *i == id).filter_map(|(_, p)| p.contents) {
+                worst = stricter(worst, Some((guard, reason(guard))));
             }
         }
     }
-    None
+    worst
 }
 
 /// What the scan saw.
@@ -297,17 +351,21 @@ pub struct Removed {
 }
 
 /// Deletes each item that still is what the scan saw. Blocks, so call it from a worker.
-pub fn remove(items: &[Expect], how: Removal, owner: isize) -> Result<Removed, String> {
+/// `warned` says that the user confirmed the warning about things Windows needs. Without it those stay.
+pub fn remove(items: &[Expect], how: Removal, warned: bool, owner: isize) -> Result<Removed, String> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-                    .ok()
-                    .map_err(|e| format!("Windows file actions are not available: {e}"))?;
+                match how {
+                    Removal::Recycle => unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                        .ok()
+                        .map_err(|e| format!("Windows file actions are not available: {e}"))?,
+                    Removal::Permanent => take_rights(),
+                }
                 let mut removed = Removed::default();
                 let mut taken = 0;
                 for item in items {
-                    match remove_one(item, how, owner, &mut taken) {
+                    match remove_one(item, how, warned, owner, &mut taken) {
                         Ok(binned) => {
                             removed.done.push(item.path.clone());
                             removed.bin.push(binned);
@@ -315,7 +373,9 @@ pub fn remove(items: &[Expect], how: Removal, owner: isize) -> Result<Removed, S
                         Err(why) => removed.failed.push((item.path.clone(), why)),
                     }
                 }
-                unsafe { CoUninitialize() };
+                if how == Removal::Recycle {
+                    unsafe { CoUninitialize() };
+                }
                 Ok(removed)
             })
             .join()
@@ -324,11 +384,25 @@ pub fn remove(items: &[Expect], how: Removal, owner: isize) -> Result<Removed, S
 }
 
 const CHANGED: &str = "It changed since the scan";
+const GONE: &str = "It is no longer there";
+const IN_USE: &str = "It is in use";
+/// The reason when starting as administrator helps.
+pub const NEEDS_ADMIN: &str = "This needs administrator rights";
+const ODD_NAME: &str = "The Recycle Bin cannot take a name that ends in a dot or a space";
+const HOLDS_DRIVE: &str = "A connected drive is inside this folder";
+const IS_DRIVE: &str = "This folder is a connected drive";
+
+/// Whether something the Recycle Bin did not take may still go with [`Removal::Permanent`].
+pub fn can_force(why: &str) -> bool {
+    ![CHANGED, GONE, HOLDS_DRIVE, IS_DRIVE, SYSTEM_PLACE, HOLDS_SYSTEM].contains(&why) && !why.starts_with(IN_USE)
+}
 
 fn describe(error: io::Error) -> String {
     match error.raw_os_error() {
-        Some(2 | 3) => "It is no longer there".to_string(),
-        Some(32 | 33) => "It is in use".to_string(),
+        Some(2 | 3) => GONE.to_string(),
+        Some(5) if !is_elevated() => NEEDS_ADMIN.to_string(),
+        Some(5) => "Windows does not allow it".to_string(),
+        Some(32 | 33) => IN_USE.to_string(),
         _ => error.to_string(),
     }
 }
@@ -354,23 +428,30 @@ struct Target {
 }
 
 impl Target {
-    fn open(expect: &Expect) -> Result<Self, String> {
+    fn open(expect: &Expect, how: Removal, warned: bool) -> Result<Self, String> {
         let path = &expect.path;
-        if !is_exact_name(path) {
-            return Err("Windows cannot safely delete a name that ends in a dot or a space".to_string());
+        if !is_exact_name(&expect.root) || path.components().any(|part| part == Component::ParentDir) {
+            return Err("This is not a full file path".to_string());
         }
-        if let Some(reason) = blocked_reason(path) {
-            return Err(reason.to_string());
+        if how == Removal::Recycle && !is_exact_name(path) {
+            return Err(ODD_NAME.to_string());
         }
+        let allowed = |path: &Path| match guard(path) {
+            Some((Guard::Careful, why)) if !warned => Err(why.to_string()),
+            Some((Guard::Never, why)) => Err(why.to_string()),
+            _ => Ok(()),
+        };
+        allowed(path)?;
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err("A whole drive cannot be deleted".to_string());
         };
         // Work on the folder's real path, so that what is checked, pinned and deleted is one place.
         let real_root = fs::canonicalize(&expect.root).map_err(describe)?;
         let below = parent.strip_prefix(&expect.root).map_err(|_| "It is not in the scanned folder")?;
-        let parent = plain(&fs::canonicalize(parent).map_err(describe)?);
+        // This form reaches names that end in a dot or a space, and paths of any length.
+        let parent = real_root.join(below);
         // The scan never follows links, so one on the way there is new and leads somewhere else.
-        if parent != plain(&real_root.join(below)) {
+        if fs::canonicalize(&parent).map_err(describe)? != parent {
             return Err(CHANGED.to_string());
         }
         let folder = OpenOptions::new()
@@ -380,15 +461,14 @@ impl Target {
             .open(&parent)
             .map_err(describe)?;
         let real = parent.join(name);
-        if let Some(reason) = blocked_reason(&real) {
-            return Err(reason.to_string());
-        }
+        allowed(&real)?;
         let meta = fs::symlink_metadata(&real).map_err(describe)?;
         if meta.file_attributes() & ATTR_REPARSE != 0 && is_mount_point(&real) {
-            return Err("This folder is a connected drive".to_string());
+            return Err(IS_DRIVE.to_string());
         }
         let is_plain_file = !meta.is_dir() && !meta.file_type().is_symlink();
-        let file = if is_plain_file {
+        // Deleting for good checks and deletes through one handle, and needs no second one.
+        let file = if is_plain_file && how == Removal::Recycle {
             let held = OpenOptions::new()
                 .read(true)
                 .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
@@ -436,7 +516,7 @@ fn is_mount_point(path: &Path) -> bool {
     unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide(with_slash).as_ptr()), &mut volume).is_ok() }
 }
 
-/// Whether another drive hangs anywhere inside. A permanent delete must never walk into one.
+/// Whether another drive hangs anywhere inside. Its folder must not go before the drive is disconnected.
 fn holds_drive(folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else { return false };
     entries.flatten().any(|entry| {
@@ -471,7 +551,6 @@ struct Outcome {
 struct Sink {
     target: Arc<Target>,
     name: OsString,
-    recycle: bool,
     outcome: Arc<Mutex<Outcome>>,
 }
 
@@ -492,7 +571,7 @@ impl Sink {
 impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> windows::core::Result<()> {
         // Without this flag the shell is about to delete for good.
-        if self.recycle && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
             return self.refuse(NO_BIN);
         }
         if self.is_target(&item) && !self.target.unchanged() {
@@ -511,7 +590,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         if let Ok(mut outcome) = self.outcome.lock() {
             if result.is_err() {
                 outcome.failed.get_or_insert(result);
-            } else if self.recycle && self.is_target(&item) {
+            } else if self.is_target(&item) {
                 outcome.stored = created.as_ref().and_then(display_path);
             }
         }
@@ -564,39 +643,301 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 
 const NO_BIN: &str = "The Recycle Bin cannot take this. Delete it permanently instead";
 
-/// One shell operation per item, so that one failure does not stop the others.
-fn remove_one(expect: &Expect, how: Removal, owner: isize, taken: &mut u64) -> Result<Option<Binned>, String> {
-    let target = Arc::new(Target::open(expect)?);
-    let recycle = how == Removal::Recycle;
-    if recycle && !can_recycle(&target.real, taken) {
+/// Lets this thread delete what file permissions lock out. Only an administrator has these rights to turn on.
+fn take_rights() {
+    unsafe {
+        let mut token = HANDLE::default();
+        if ImpersonateSelf(SecurityImpersonation).is_err()
+            || OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, true, &mut token).is_err()
+        {
+            return;
+        }
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            let mut right = LUID_AND_ATTRIBUTES { Attributes: SE_PRIVILEGE_ENABLED, ..Default::default() };
+            if LookupPrivilegeValueW(None, name, &mut right.Luid).is_ok() {
+                let wanted = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [right] };
+                // Without the right nothing changes, and deleting then says what it lacks.
+                let _ = AdjustTokenPrivileges(token, false, Some(&wanted), 0, None, None);
+            }
+        }
+        let _ = CloseHandle(token);
+    }
+}
+
+/// The programs that have one of these files open.
+fn users_of(files: &[PathBuf]) -> Vec<String> {
+    let names: Vec<Vec<u16>> = files.iter().map(|f| wide(plain(f))).collect();
+    let names: Vec<PCWSTR> = names.iter().map(|n| PCWSTR(n.as_ptr())).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut session = 0;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let mut found = vec![RM_PROCESS_INFO::default(); 64];
+    let (mut needed, mut count, mut reasons) = (0, found.len() as u32, 0);
+    unsafe {
+        if RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())).is_err() {
+            return Vec::new();
+        }
+        let listed = RmRegisterResources(session, Some(&names), None, None).is_ok()
+            && RmGetList(session, &mut needed, &mut count, Some(found.as_mut_ptr()), &mut reasons).is_ok();
+        let _ = RmEndSession(session);
+        found.truncate(if listed { count as usize } else { 0 });
+    }
+    let mut programs: Vec<String> = found
+        .iter()
+        .filter(|p| p.Process.dwProcessId != std::process::id())
+        .map(|p| from_wide(&p.strAppName).to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    programs.sort();
+    programs.dedup();
+    programs
+}
+
+/// "It is in use by A and B. Close them and try again", or `None` when no program is known to hold it.
+fn held_by(files: &[PathBuf]) -> Option<String> {
+    let programs = users_of(files);
+    let (who, them) = match programs.as_slice() {
+        [] => return None,
+        [one] => (one.clone(), "it"),
+        [one, two] => (format!("{one} and {two}"), "them"),
+        [one, two, rest @ ..] => (format!("{one}, {two} and {} more", rest.len()), "them"),
+    };
+    Some(format!("{IN_USE} by {who}. Close {them} and try again"))
+}
+
+/// Up to `most` files in a folder, or the file itself. Links are not followed.
+fn some_files(path: &Path, most: usize) -> Vec<PathBuf> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return vec![path.into()];
+    }
+    let (mut files, mut folders) = (Vec::new(), vec![path.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            if files.len() >= most {
+                return files;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                Ok(kind) if kind.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+/// Opens an entry itself, never what a link leads to. A folder cannot be renamed or swapped while this is open.
+fn open_to_delete(path: &Path, is_dir: bool) -> io::Result<File> {
+    let (access, share) = if is_dir {
+        (DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    } else {
+        (DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    };
+    let file = OpenOptions::new()
+        .access_mode(access.0)
+        .share_mode(share.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .open(path)?;
+    if file.metadata()?.is_dir() == is_dir { Ok(file) } else { Err(io::Error::other(CHANGED)) }
+}
+
+/// Deletes the entry that is open, also when it is read-only.
+fn delete_open(file: &File, path: &Path) -> io::Result<()> {
+    let handle = HANDLE(file.as_raw_handle());
+    let how = FILE_DISPOSITION_FLAG_DELETE.0
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0;
+    let modern = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(how) };
+    let size = size_of::<FILE_DISPOSITION_INFO_EX>() as u32;
+    if unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const modern).cast(), size) }.is_ok() {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // FAT, exFAT and many network drives only know the older request.
+    if !matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
+        return Err(error);
+    }
+    let meta = file.metadata()?;
+    let mut permissions = meta.permissions();
+    if permissions.readonly() && meta.file_attributes() & ATTR_REPARSE == 0 {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    let older = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = size_of::<FILE_DISPOSITION_INFO>() as u32;
+    unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const older).cast(), size) }
+        .map_err(|_| io::Error::last_os_error())
+}
+
+/// What stood in the way inside a folder.
+#[derive(Default)]
+struct Leftover {
+    gone: u64,
+    kept: u64,
+    first: Option<io::Error>,
+    /// Some of the files, to find out who uses them.
+    files: Vec<PathBuf>,
+}
+
+impl Leftover {
+    fn add(&mut self, path: PathBuf, error: io::Error) {
+        self.kept += 1;
+        self.first.get_or_insert(error);
+        if self.files.len() < 64 {
+            self.files.push(path);
+        }
+    }
+
+    fn message(self) -> Option<String> {
+        let why = held_by(&self.files).unwrap_or_else(|| self.first.map_or_else(String::new, describe));
+        match (self.kept, self.gone) {
+            (0, _) => None,
+            (_, 0) => Some(why),
+            (1, _) => Some(format!("1 item in it could not be deleted, the rest is gone. {why}")),
+            (n, _) => Some(format!("{n} items in it could not be deleted, the rest is gone. {why}")),
+        }
+    }
+}
+
+/// Deletes for good, and goes on past what cannot go. Each folder is held open until everything in it is gone,
+/// so nothing on the way can be swapped for a link. A link goes itself and is never followed.
+fn erase(target: &Target) -> Result<(), String> {
+    struct Level {
+        path: PathBuf,
+        held: File,
+        entries: fs::ReadDir,
+        whole: bool,
+    }
+    let one_file = |path: &Path, e: io::Error| match e.raw_os_error() {
+        // Deleting a program that runs is an access error.
+        Some(5 | 32 | 33) => held_by(&[path.into()]).unwrap_or_else(|| describe(e)),
+        _ => describe(e),
+    };
+    let is_dir = fs::symlink_metadata(&target.real).map_err(describe)?.is_dir();
+    let top = open_to_delete(&target.real, is_dir).map_err(|e| one_file(&target.real, e))?;
+    if file_id(&top) != Some(target.id) || !top.metadata().is_ok_and(|m| matches(&m, &target.expect)) {
+        return Err(CHANGED.to_string());
+    }
+    if !is_dir {
+        let deleted = delete_open(&top, &target.real);
+        // Windows cannot find out who uses a file while this holds it.
+        drop(top);
+        return deleted.map_err(|e| one_file(&target.real, e));
+    }
+    let mut left = Leftover::default();
+    let entries = fs::read_dir(&target.real).map_err(describe)?;
+    // Not recursive, because a folder can be thousands of levels deep.
+    let mut open = vec![Level { path: target.real.clone(), held: top, entries, whole: true }];
+    while let Some(level) = open.last_mut() {
+        let Some(entry) = level.entries.next() else {
+            let Some(Level { path, held, entries, whole }) = open.pop() else { break };
+            drop(entries);
+            let gone = whole
+                && match delete_open(&held, &path) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        left.add(path, e);
+                        false
+                    }
+                };
+            if gone {
+                left.gone += 1;
+            } else if let Some(above) = open.last_mut() {
+                above.whole = false;
+            }
+            continue;
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                level.whole = false;
+                left.add(level.path.clone(), e);
+                continue;
+            }
+        };
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let step = open_to_delete(&path, is_dir).and_then(|held| {
+            if is_dir {
+                let entries = fs::read_dir(&path)?;
+                return Ok(Some(Level { path: path.clone(), held, entries, whole: true }));
+            }
+            delete_open(&held, &path).map(|()| None)
+        });
+        match step {
+            Ok(Some(folder)) => open.push(folder),
+            Ok(None) => left.gone += 1,
+            // Somebody else deleted it first.
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 3)) => {}
+            Err(e) => {
+                level.whole = false;
+                left.add(path, e);
+            }
+        }
+    }
+    left.message().map_or(Ok(()), Err)
+}
+
+fn remove_one(
+    expect: &Expect,
+    how: Removal,
+    warned: bool,
+    owner: isize,
+    taken: &mut u64,
+) -> Result<Option<Binned>, String> {
+    let target = Target::open(expect, how, warned)?;
+    if how == Removal::Permanent {
+        // A link is not walked: `metadata` here describes the link itself.
+        if fs::symlink_metadata(&target.real).is_ok_and(|m| m.is_dir()) && holds_drive(&target.real) {
+            return Err(HOLDS_DRIVE.to_string());
+        }
+        return erase(&target).map(|()| None);
+    }
+    let real = target.real.clone();
+    if !can_recycle(&plain(&real), taken) {
         return Err(NO_BIN.to_string());
     }
-    // A link is not walked: `metadata` here describes the link itself.
-    if !recycle && fs::symlink_metadata(&target.real).is_ok_and(|m| m.is_dir()) && holds_drive(&target.real) {
-        return Err("A connected drive is inside this folder".to_string());
-    }
-    let fail = |e: windows::core::Error| format!("Windows could not delete it: {}", e.message());
+    recycle(target, owner).map_err(|why| {
+        // The shell only says that it failed.
+        if can_force(&why) { held_by(&some_files(&real, 1000)).unwrap_or(why) } else { why }
+    })
+}
+
+/// One shell operation per item, so that one failure does not stop the others.
+fn recycle(target: Target, owner: isize) -> Result<Option<Binned>, String> {
+    let target = Arc::new(target);
+    let shell_path = plain(&target.real);
+    let fail = |e: windows::core::Error| match e.code().0 as u32 {
+        // Access denied, from Windows itself and from its copy engine.
+        0x8007_0005 | 0x8027_0021 | 0x8027_0022 if !is_elevated() => NEEDS_ADMIN.to_string(),
+        _ => format!("Windows could not delete it: {}", e.message()),
+    };
     let outcome = Arc::new(Mutex::new(Outcome::default()));
     let (performed, aborted, original) = unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(fail)?;
         // Connected elements would take a folder "page_files" along with "page.htm".
-        let mut flags =
-            FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NO_CONNECTED_ELEMENTS | FOFX_EARLYFAILURE;
-        if recycle {
-            flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE;
-        }
+        let flags = FOF_NOCONFIRMATION
+            | FOF_SILENT
+            | FOF_NOERRORUI
+            | FOF_NO_CONNECTED_ELEMENTS
+            | FOFX_EARLYFAILURE
+            | FOF_ALLOWUNDO
+            | FOFX_RECYCLEONDELETE;
         operation.SetOperationFlags(flags).map_err(fail)?;
         if owner != 0 {
             operation.SetOwnerWindow(HWND(owner as *mut c_void)).map_err(fail)?;
         }
         let item: IShellItem =
-            SHCreateItemFromParsingName(PCWSTR(wide(&target.real).as_ptr()), None).map_err(fail)?;
+            SHCreateItemFromParsingName(PCWSTR(wide(&shell_path).as_ptr()), None).map_err(fail)?;
         let name = display_path(&item).ok_or("It is not a normal file")?;
         if identity(Path::new(&name), false) != Some(target.id) {
             return Err("Windows reads this name as a different file".to_string());
         }
         let sink: IFileOperationProgressSink =
-            Sink { target: target.clone(), name: name.clone(), recycle, outcome: outcome.clone() }.into();
+            Sink { target: target.clone(), name: name.clone(), outcome: outcome.clone() }.into();
         operation.DeleteItem(&item, &sink).map_err(fail)?;
         let performed = operation.PerformOperations();
         (performed, operation.GetAnyOperationsAborted().is_ok_and(|a| a.as_bool()), name)
@@ -656,14 +997,18 @@ pub fn in_bin(binned: &Binned) -> bool {
 }
 
 /// Moves something from the Recycle Bin back to where it was. Never replaces anything.
-pub fn restore(binned: &Binned) -> Result<(), String> {
+/// `own` is for what this run of the app deleted itself. The history is a file anyone can change, so without it
+/// nothing goes into the folders of Windows and programs.
+pub fn restore(binned: &Binned, own: bool) -> Result<(), String> {
     let original = Path::new(&binned.original);
     let info = bin_record(binned).ok_or(NOT_IN_BIN)?;
     if !is_exact_name(original) {
         return Err("Windows cannot safely restore a name that ends in a dot or a space".to_string());
     }
-    if let Some(reason) = blocked_reason(original) {
-        return Err(reason.to_string());
+    match guard(original) {
+        Some((Guard::Never, reason)) => return Err(reason.to_string()),
+        Some(_) if !own => return Err("Open the Recycle Bin of Windows to restore this one".to_string()),
+        _ => {}
     }
     if fs::symlink_metadata(original).is_ok() {
         return Err("Something with the same name is there already".to_string());
@@ -697,7 +1042,7 @@ fn bin_schedule(on: Option<u32>, cadence: Option<u32>, days: Option<u32>) -> Opt
     days.filter(|&days| days > 0 && on == Some(1) && cadence.is_some_and(|every| every > 0))
 }
 
-fn registry_number(root: HKEY, key: &str, value: &str) -> Option<u32> {
+pub(crate) fn registry_number(root: HKEY, key: &str, value: &str) -> Option<u32> {
     let (mut data, mut len) = (0u32, 4u32);
     let status = unsafe {
         RegGetValueW(
@@ -1089,7 +1434,7 @@ mod tests {
             r"D:\a\...".into(),
         ];
         for path in &blocked {
-            assert!(blocked_reason(Path::new(path)).is_some(), "not blocked: {path}");
+            assert!(guard(Path::new(path)).is_some(), "not guarded: {path}");
         }
         let allowed = [
             r"D:\Games".into(),
@@ -1107,8 +1452,27 @@ mod tests {
             r"\\server\share\folder".into(),
         ];
         for path in &allowed {
-            assert_eq!(blocked_reason(Path::new(path)), None, "blocked: {path}");
+            assert_eq!(guard(Path::new(path)), None, "guarded: {path}");
         }
+        let level = |path: String| guard(Path::new(&path)).unwrap().0;
+        for path in [&format!("{drive}\\"), &win, &files, &data, &users, &profile, &local, &roaming] {
+            assert_eq!(level(path.clone()), Guard::Never, "{path}");
+        }
+        assert_eq!(level(format!(r"{win}\System32")), Guard::Never);
+        for path in [
+            format!(r"{win}\notepad.exe"),
+            format!(r"\\?\{win}\System32\kernel32.dll"),
+            format!(r"{files}\WindowsApps\x"),
+            format!(r"{files}\Common Files"),
+            format!(r"{data}\Microsoft\x"),
+            format!(r"{local}\Microsoft"),
+            format!(r"{users}\SomeoneElse"),
+            r"D:\Boot\BCD".into(),
+        ] {
+            assert_eq!(level(path.clone()), Guard::Careful, "{path}");
+        }
+        assert_eq!(level(format!(r"{files}\Some App\app.exe")), Guard::Program);
+        assert_eq!(level(format!(r"{drive}\PROGRA~1\Some App")), Guard::Program);
     }
 
     #[test]
@@ -1117,9 +1481,9 @@ mod tests {
         let link = dir.path("win");
         junction(&link, Path::new(&std::env::var("SystemRoot").unwrap()));
         // The link may go, but nothing reached through it may.
-        assert_eq!(blocked_reason(&link), None);
-        assert!(blocked_reason(&link.join("System32")).is_some());
-        assert!(blocked_reason(&link.join("notepad.exe")).is_some());
+        assert_eq!(guard(&link), None);
+        assert!(guard(&link.join("System32")).is_some());
+        assert!(guard(&link.join("notepad.exe")).is_some());
     }
 
     #[test]
@@ -1130,7 +1494,7 @@ mod tests {
             dir.file(r"loft_test_folder\inner\a.txt", b"a");
             let folder = dir.path("loft_test_folder");
             assert!(can_recycle(&file, &mut 0));
-            let removed = remove(&[seen(&file), seen(&folder)], how, 0).unwrap();
+            let removed = remove(&[seen(&file), seen(&folder)], how, false, 0).unwrap();
             assert_eq!(removed.failed, []);
             assert_eq!(removed.done, [file.clone(), folder.clone()]);
             assert!(gone(&file) && gone(&folder));
@@ -1143,26 +1507,26 @@ mod tests {
         let file = dir.file(r"loft_test_sub\note.txt", b"hello");
         dir.file(r"loft_test_tree\inner\a.txt", b"a");
         let tree = dir.path("loft_test_tree");
-        let removed = remove(&[seen(&file), seen(&tree)], Removal::Recycle, 0).unwrap();
+        let removed = remove(&[seen(&file), seen(&tree)], Removal::Recycle, false, 0).unwrap();
         assert_eq!(removed.failed, []);
         let bin: Vec<Binned> = removed.bin.into_iter().map(|b| b.expect("a place in the bin")).collect();
         assert!(bin.iter().all(in_bin));
 
         // Its place is taken: nothing is replaced, and it stays in the bin.
         fs::write(&file, "newer").unwrap();
-        assert!(restore(&bin[0]).unwrap_err().contains("already"));
+        assert!(restore(&bin[0], false).unwrap_err().contains("already"));
         assert!(in_bin(&bin[0]) && fs::read(&file).unwrap() == b"newer");
         // The folder it was in is gone as well.
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
         for binned in &bin {
-            restore(binned).unwrap();
+            restore(binned, false).unwrap();
             assert!(!in_bin(binned));
-            assert_eq!(restore(binned), Err(NOT_IN_BIN.to_string()));
+            assert_eq!(restore(binned, false), Err(NOT_IN_BIN.to_string()));
         }
         assert_eq!(fs::read(&file).unwrap(), b"hello");
         assert_eq!(fs::read(tree.join(r"inner\a.txt")).unwrap(), b"a");
 
-        let removed = remove(&[seen(&file)], Removal::Permanent, 0).unwrap();
+        let removed = remove(&[seen(&file)], Removal::Permanent, false, 0).unwrap();
         assert_eq!(removed.bin, [None]);
     }
 
@@ -1170,16 +1534,16 @@ mod tests {
     fn restores_only_what_the_bin_recorded() {
         let dir = TestDir::new();
         let file = dir.file("loft_test_real.txt", b"1");
-        let binned = remove(&[seen(&file)], Removal::Recycle, 0).unwrap().bin.remove(0).unwrap();
+        let binned = remove(&[seen(&file)], Removal::Recycle, false, 0).unwrap().bin.remove(0).unwrap();
         let elsewhere = Binned { original: dir.path("other.txt").into(), ..binned.clone() };
         let outside = dir.file(r"$Recycle.Bin\S-1\$Rabc.txt", b"1");
         let forged = Binned { stored: outside.clone().into(), ..binned.clone() };
         let plain = Binned { stored: dir.file("plain.txt", b"1").into(), ..binned.clone() };
         for bad in [&elsewhere, &forged, &plain] {
-            assert_eq!(restore(bad), Err(NOT_IN_BIN.to_string()));
+            assert_eq!(restore(bad, true), Err(NOT_IN_BIN.to_string()));
         }
         assert!(outside.exists() && gone(&dir.path("other.txt")));
-        restore(&binned).unwrap();
+        restore(&binned, false).unwrap();
         for info in [&b""[..], &[2, 0, 0, 0, 0, 0, 0, 0], &[0xFF; 40]] {
             assert_eq!(recorded_path(info), None);
         }
@@ -1206,7 +1570,7 @@ mod tests {
         for how in [Removal::Permanent, Removal::Recycle] {
             let page = dir.file("loft_test_page.htm", b"<p>");
             let beside = dir.file(r"loft_test_page_files\image.txt", b"keep me");
-            assert_eq!(remove(&[seen(&page)], how, 0).unwrap().failed, []);
+            assert_eq!(remove(&[seen(&page)], how, false, 0).unwrap().failed, []);
             assert!(gone(&page) && beside.exists());
         }
     }
@@ -1218,7 +1582,7 @@ mod tests {
         let name = OsString::from_wide(&[0x6B, 0xD800, 0x6C]);
         let odd = dir.0.join(&name);
         fs::write(&odd, "x").unwrap();
-        let removed = remove(&[seen(&odd)], Removal::Permanent, 0).unwrap();
+        let removed = remove(&[seen(&odd)], Removal::Permanent, false, 0).unwrap();
         assert_eq!(removed.failed, []);
         assert!(gone(&odd));
         // A name ending in a dot would reach its neighbour without the dot.
@@ -1228,12 +1592,113 @@ mod tests {
         fs::write(&dotted, "important").unwrap();
         let mut expect = seen(&neighbour);
         expect.path = dir.path("keep.");
-        for how in [Removal::Permanent, Removal::Recycle] {
-            let removed = remove(std::slice::from_ref(&expect), how, 0).unwrap();
-            assert_eq!(removed.done, [] as [PathBuf; 0]);
-            assert!(neighbour.exists() && dotted.exists());
+        let removed = remove(std::slice::from_ref(&expect), Removal::Recycle, false, 0).unwrap();
+        assert!(removed.done.is_empty() && can_force(&removed.failed[0].1));
+        assert!(neighbour.exists() && dotted.exists());
+        let meta = fs::symlink_metadata(&dotted).unwrap();
+        (expect.size, expect.modified) = (meta.len(), meta.last_write_time() as i64);
+        assert_eq!(remove(&[expect], Removal::Permanent, false, 0).unwrap().failed, []);
+        assert!(neighbour.exists() && gone(&dotted));
+    }
+
+    #[test]
+    fn deletes_what_windows_makes_hard() {
+        let dir = TestDir::new();
+        let locked = dir.file(r"tree\read only", b"1");
+        let mut permissions = fs::metadata(&locked).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&locked, permissions).unwrap();
+        // Much longer than 260 characters.
+        let mut deep = PathBuf::from(format!(r"\\?\{}", dir.path("tree").display()));
+        for _ in 0..40 {
+            deep.push("a long folder name");
         }
-        fs::remove_file(dotted).unwrap();
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("ends in a dot."), "1").unwrap();
+        // Open in another program that does not mind.
+        let shared = dir.file(r"tree\shared", b"1");
+        let holder = fs::File::open(&shared).unwrap();
+        let removed = remove(&[seen(&dir.path("tree"))], Removal::Permanent, false, 0).unwrap();
+        drop(holder);
+        assert_eq!(removed.failed, []);
+        assert!(gone(&dir.path("tree")));
+    }
+
+    #[test]
+    #[ignore = "needs an administrator"]
+    fn deletes_what_permissions_lock_out() {
+        assert!(is_elevated());
+        let dir = TestDir::new();
+        dir.file(r"tree\sub\locked", b"1");
+        // What Windows does with its own files: another owner, and rights for nobody else.
+        for arguments in [["/setowner", "*S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "/T"], ["/inheritance:r", "/deny", "*S-1-1-0:(OI)(CI)F"]] {
+            let done = Command::new("icacls").arg(dir.path("tree")).args(arguments).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+        assert!(fs::remove_dir_all(dir.path("tree")).is_err());
+        let removed = remove(&[seen(&dir.path("tree"))], Removal::Permanent, false, 0).unwrap();
+        assert_eq!(removed.failed, []);
+        assert!(gone(&dir.path("tree")));
+    }
+
+    #[test]
+    fn deletes_around_a_locked_file_and_says_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TestDir::new();
+        let locked = dir.file(r"tree\sub\locked", b"1");
+        let free = dir.file(r"tree\sub\free", b"1");
+        dir.file(r"tree\other\free", b"1");
+        let holder = fs::OpenOptions::new().read(true).share_mode(1).open(&locked).unwrap();
+        let removed = remove(&[seen(&dir.path("tree"))], Removal::Permanent, false, 0).unwrap();
+        drop(holder);
+        assert!(removed.done.is_empty());
+        assert_eq!(removed.failed[0].1, "1 item in it could not be deleted, the rest is gone. It is in use");
+        assert!(locked.exists() && gone(&free) && gone(&dir.path(r"tree\other")));
+    }
+
+    #[test]
+    fn names_the_program_that_uses_a_file() {
+        let dir = TestDir::new();
+        let busy = dir.path("loft_test_busy.exe");
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        fs::copy(system.join("ping.exe"), &busy).unwrap();
+        let mut child = Command::new(&busy)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        // Windows cannot say anything about a program that is still starting.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let results = [Removal::Permanent, Removal::Recycle].map(|how| remove(&[seen(&busy)], how, false, 0).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Windows lets a running program move to the bin, but never deletes it for good.
+        assert!(results[0].failed[0].1.starts_with("It is in use by "), "{:?}", results[0].failed);
+        assert!(!can_force(&results[0].failed[0].1));
+    }
+
+    #[test]
+    fn restores_into_programs_only_what_it_deleted_itself() {
+        let dir = TestDir::new();
+        let file = dir.file("loft_test_forged.txt", b"1");
+        let binned = remove(&[seen(&file)], Removal::Recycle, false, 0).unwrap().bin.remove(0).unwrap();
+        // A forged note in the bin and in the history, that would put a file into a program.
+        let target = PathBuf::from(std::env::var("ProgramFiles").unwrap()).join(r"Loft test\forged.dll");
+        let name: Vec<u16> = wide(&target);
+        let mut info = [2u64.to_le_bytes(), 1u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
+        info.extend((name.len() as u32).to_le_bytes());
+        info.extend(name.iter().flat_map(|c| c.to_le_bytes()));
+        let note = bin_record(&binned).unwrap();
+        let before = fs::read(&note).unwrap();
+        fs::write(&note, info).unwrap();
+        let forged = Binned { original: target.clone().into(), ..binned.clone() };
+        if in_bin(&forged) {
+            assert!(restore(&forged, false).unwrap_err().contains("Recycle Bin of Windows"));
+            assert!(gone(&target));
+        }
+        fs::write(&note, before).unwrap();
+        restore(&binned, false).unwrap();
     }
 
     #[test]
@@ -1254,7 +1719,7 @@ mod tests {
         fs::remove_file(&missing).unwrap();
         let good = dir.file("good", b"1");
         let items = [expect_grown, expect_folder, expect_touched, expect_missing, seen(&good)];
-        let removed = remove(&items, Removal::Permanent, 0).unwrap();
+        let removed = remove(&items, Removal::Permanent, false, 0).unwrap();
         assert_eq!(removed.done, std::slice::from_ref(&good));
         assert_eq!(removed.failed.len(), 4);
         assert!(grown.exists() && folder.is_dir() && touched.exists() && gone(&good));
@@ -1270,14 +1735,14 @@ mod tests {
         fs::remove_dir_all(dir.path(r"scanned\old")).unwrap();
         junction(&dir.path(r"scanned\old"), &dir.path("current"));
         for how in [Removal::Permanent, Removal::Recycle] {
-            let removed = remove(std::slice::from_ref(&expect), how, 0).unwrap();
+            let removed = remove(std::slice::from_ref(&expect), how, false, 0).unwrap();
             assert_eq!(removed.failed, [(expect.path.clone(), CHANGED.to_string())]);
             assert!(kept.exists());
         }
         // A link above the scanned folder is how the user got there.
         let mut above = seen(&dir.path(r"scanned\old\build\kept.txt"));
         above.root = dir.path(r"scanned\old");
-        assert_eq!(remove(&[above], Removal::Permanent, 0).unwrap().failed, []);
+        assert_eq!(remove(&[above], Removal::Permanent, false, 0).unwrap().failed, []);
         assert!(!kept.exists());
     }
 
@@ -1286,8 +1751,8 @@ mod tests {
         let notepad = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("notepad.exe");
         // Deliberately wrong expectations: even a broken guard could not get past the size check.
         let expect = Expect { path: notepad.clone(), root: notepad.parent().unwrap().into(), is_dir: true, size: 0, modified: 0 };
-        let removed = remove(&[expect], Removal::Permanent, 0).unwrap();
-        assert_eq!(removed.failed, [(notepad.clone(), blocked_reason(&notepad).unwrap().to_string())]);
+        let removed = remove(&[expect], Removal::Permanent, false, 0).unwrap();
+        assert_eq!(removed.failed, [(notepad.clone(), guard(&notepad).unwrap().1.to_string())]);
     }
 
     #[test]
@@ -1297,13 +1762,13 @@ mod tests {
         for how in [Removal::Permanent, Removal::Recycle] {
             let link = dir.path("loft_test_link");
             junction(&link, &dir.path("target"));
-            let removed = remove(&[seen(&link)], how, 0).unwrap();
+            let removed = remove(&[seen(&link)], how, false, 0).unwrap();
             assert_eq!(removed.failed, []);
             assert!(gone(&link) && kept.exists());
             // Also when the link sits inside the folder that goes.
             fs::create_dir(dir.path("loft_test_outer")).unwrap();
             junction(&dir.path(r"loft_test_outer\inner"), &dir.path("target"));
-            let removed = remove(&[seen(&dir.path("loft_test_outer"))], how, 0).unwrap();
+            let removed = remove(&[seen(&dir.path("loft_test_outer"))], how, false, 0).unwrap();
             assert_eq!(removed.failed, []);
             assert_eq!(fs::read(&kept).unwrap(), b"keep me");
         }
@@ -1333,7 +1798,7 @@ mod tests {
         let free = dir.file("free", b"1");
         let items = [seen(&locked), seen(&free)];
         let holder = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
-        let removed = remove(&items, Removal::Permanent, 0).unwrap();
+        let removed = remove(&items, Removal::Permanent, false, 0).unwrap();
         drop(holder);
         assert_eq!(removed.done, std::slice::from_ref(&free));
         assert_eq!(removed.failed.len(), 1);

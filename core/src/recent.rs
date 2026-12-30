@@ -71,10 +71,11 @@ pub fn prune(list: &mut Vec<Batch>, keep_hours: u32, now: u64) {
 }
 
 /// Puts back what the bin still holds, and says what came back and what did not.
-pub fn restore(batch: &Batch) -> (Vec<Binned>, Vec<String>) {
+/// `own` is for what this run of the app deleted itself.
+pub fn restore(batch: &Batch, own: bool) -> (Vec<Binned>, Vec<String>) {
     let (mut done, mut failed) = (Vec::new(), Vec::new());
     for binned in batch.items.iter().filter_map(|i| i.bin.as_ref()) {
-        match ops::restore(binned) {
+        match ops::restore(binned, own) {
             Ok(()) => done.push(binned.clone()),
             Err(why) => {
                 let name = Path::new(&binned.original).file_name().unwrap_or(&binned.original);
@@ -176,20 +177,20 @@ mod tests {
                 Expect { path, root: dir.0.clone(), is_dir: false, size: 2, modified: modified as i64 }
             })
             .into();
-        let removed = remove(&items, Removal::Recycle, 0).unwrap();
+        let removed = remove(&items, Removal::Recycle, false, 0).unwrap();
         let items = removed.bin.into_iter().map(|bin| Item { size: 2, bin }).collect();
         let mut list = vec![Batch::new("2 items".into(), String::new(), items)];
         assert_eq!((list[0].in_bin(), list[0].size(), list[0].recycled()), (2, 4, true));
         // One place is taken, so that one stays in the history.
         dir.file("loft_test_2", b"new");
-        let (done, failed) = restore(&list[0]);
+        let (done, failed) = restore(&list[0], false);
         assert_eq!((done.len(), failed.len()), (1, 1));
         assert!(failed[0].contains("loft_test_2"), "{failed:?}");
         let id = list[0].id;
         forget(&mut list, id, &done);
         assert_eq!((list[0].items.len(), list[0].in_bin()), (1, 1));
         fs::remove_file(dir.path("loft_test_2")).unwrap();
-        let (done, failed) = restore(&list[0]);
+        let (done, failed) = restore(&list[0], false);
         assert_eq!(failed, [] as [String; 0]);
         forget(&mut list, id, &done);
         assert!(list.is_empty() && dir.path("loft_test_1").exists() && dir.path("loft_test_2").exists());

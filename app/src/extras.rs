@@ -65,6 +65,7 @@ impl State {
             path: String::new(),
             button: "Empty",
             danger: true,
+            wait: 0,
         };
         // A question about files that is still on its way must not replace this one.
         self.dialog_gen += 1;

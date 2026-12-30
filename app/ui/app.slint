@@ -63,7 +63,7 @@ component SelectionBar inherits Rectangle {
             }
         }
         if App.selection-single && App.selection-real: VerticalLayout { alignment: center; Button { text: "Show in Explorer"; clicked => { App.act(Action.reveal); } } }
-        if App.selection-real && !App.known-keep && App.selection-locked == "": VerticalLayout {
+        if App.selection-real && App.selection-locked == "": VerticalLayout {
             alignment: center;
             Button { text: "Move to Recycle Bin"; clicked => { App.act(Action.recycle); } }
         }
@@ -480,14 +480,39 @@ export component MainWindow inherits Window {
             padding: 24px;
             spacing: 10px;
             Text { text: App.dialog-title; color: Theme.text; font-size: 19px; font-weight: 700; wrap: word-wrap; }
+            if App.dialog-warning: Text { text: "Your PC may stop working"; color: Theme.danger; font-size: 14.5px; font-weight: 600; wrap: word-wrap; }
             Text { text: App.dialog-text; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
             if App.dialog-path != "": Text { text: App.dialog-path; color: Theme.soft; font-size: Theme.small; wrap: char-wrap; overflow: elide; max-height: 68px; }
+            // Drains while the button is still off.
+            if App.dialog-warning: VerticalLayout {
+                padding-top: 6px;
+                spacing: 7px;
+                Text {
+                    text: App.dialog-wait > 1 ? "You can delete it in \{App.dialog-wait} seconds"
+                        : App.dialog-wait == 1 ? "You can delete it in 1 second" : "You can delete it now";
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                }
+                Rectangle {
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: Theme.selected;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * App.dialog-wait / 10;
+                        border-radius: 2.5px;
+                        background: Theme.danger;
+                        animate width { duration: Theme.motion ? 1s : 0ms; }
+                    }
+                }
+            }
             Rectangle { height: 8px; }
             HorizontalLayout {
                 alignment: end;
                 spacing: 8px;
                 Button { text: "Cancel"; above: true; clicked => { App.dialog-done(false); } }
-                Button { text: App.dialog-button; above: true; primary: !App.dialog-danger; danger: App.dialog-danger; clicked => { App.dialog-done(true); } }
+                Button { text: App.dialog-button; above: true; enabled: App.dialog-wait <= 0; primary: !App.dialog-danger; danger: App.dialog-danger; clicked => { App.dialog-done(true); } }
             }
         }
     }
