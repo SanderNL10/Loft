@@ -3,6 +3,7 @@
 ## 1.1.0
 
 ### New
+- **One window:** Opening Loft again brings up the window that is already open
 - **Delete almost anything:** Loft no longer refuses files of Windows, drivers and boot files. It warns that your PC may stop working, and the Delete button works after 10 seconds
 - **Names of programs:** Loft reads what is installed and says what a folder belongs to, such as "Part of Counter-Strike 2, a Steam game", with where to uninstall it. It knows Steam, Epic, Xbox, GOG, EA, Ubisoft, Riot, the Microsoft Store and installed programs
 - **Looks inside files:** Shows the name and maker of a program file, and what a file without a familiar ending really is

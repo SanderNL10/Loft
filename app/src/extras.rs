@@ -11,7 +11,7 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use crate::actions::{DialogText, Pending};
 use crate::state::{State, ui};
 use crate::sound::{self, Sound};
-use crate::{App, Change, Page, PlaceRow, Theme, format, win};
+use crate::{App, Change, Page, PlaceRow, Theme, format, single, win};
 
 const IDLE: i32 = 0;
 const CHECKING: i32 = 1;
@@ -164,11 +164,14 @@ impl State {
 
     /// Starts again as administrator. With `otherwise`, a refusal still scans the normal way.
     pub fn restart_elevated(&mut self, drive: PathBuf, otherwise: bool) {
+        // The new copy must not hand over to this one, which is about to quit.
+        single::release();
         std::thread::spawn(move || {
             let result = win::with_com(|| ops::restart_elevated(&drive));
             ui(move |s| match result {
                 Ok(true) => s.quit(),
                 other => {
+                    single::retake();
                     if otherwise {
                         s.start_scan(drive, true);
                     }

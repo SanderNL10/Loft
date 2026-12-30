@@ -12,6 +12,7 @@ mod map;
 mod recent;
 mod shelf;
 mod shot;
+mod single;
 mod sound;
 mod state;
 mod tree_model;
@@ -69,6 +70,8 @@ fn main() {
     let args = Args::parse(std::env::args_os().skip(1));
     if args.shot.is_some() {
         win::attach_console();
+    } else if !single::claim() {
+        return;
     }
     // The software renderer is the only one built in: no graphics driver to load, so it starts at once and stays small.
     let shown = MainWindow::new().and_then(|window| window.show().map(|()| window));
@@ -79,6 +82,8 @@ fn main() {
     if let Err(e) = run(window, args) {
         eprintln!("Loft stopped: {e}");
     }
+    // A start while this copy is still closing opens its own window.
+    single::release();
 }
 
 fn run(window: MainWindow, args: Args) -> Result<(), slint::PlatformError> {
