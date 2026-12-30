@@ -43,6 +43,9 @@ Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live a
 
 **Understand it**
 - **What is this:** which program or game a folder belongs to and where to uninstall it, and a plain answer for well-known files and folders, such as `hiberfil.sys`, `WinSxS` or `node_modules`
+- **Knows it from the inside:** recognizes games, projects, Minecraft worlds, browser profiles and series by what is in them, and shows how it knows
+- **Details:** length and dimensions of media, what a ZIP holds, when you last played a game, and which site a file came from
+- **Not needed anymore:** points out unplayed Steam games, data of removed programs, old installers and archives that are already unpacked
 - **Largest files**, sorted by size, date or name
 - **Duplicates**, found by their content and not only by name
 - **Search** by name, path, type (`.mp4`) or size (`>1gb`)
@@ -112,6 +115,8 @@ A native Rust program with a [Slint](https://slint.dev) window. Nothing runs in 
 | [`core/src/index.rs`](core/src/index.rs) | The scanned tree, small enough to keep millions of files in memory |
 | [`core/src/treemap.rs`](core/src/treemap.rs) | Lays out and draws the map |
 | [`core/src/known.rs`](core/src/known.rs) | What well-known files are, and whether they can go |
+| [`core/src/shape.rs`](core/src/shape.rs) | What a folder is, judged by what is in it |
+| [`core/src/media.rs`](core/src/media.rs) | Length, dimensions and other details from inside files |
 | [`core/src/ops.rs`](core/src/ops.rs) | Removing files, and every check before that |
 | [`core/src/recent.rs`](core/src/recent.rs) | The Recently Deleted history |
 | [`core/src/updater`](core/src/updater) | Finds new versions, verifies them, and puts the old one back if the new one cannot be started |

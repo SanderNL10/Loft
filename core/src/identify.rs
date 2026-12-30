@@ -11,27 +11,53 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
+use crate::known::Fact;
 use crate::ops::{from_wide, wide};
+use crate::{media, text};
 
 const MOST_BYTES: u32 = 1 << 20;
 
-/// One sentence about a file. Reads from it, so call it from a worker, and not for files that are only in the cloud.
-pub fn look_inside(path: &Path) -> Option<String> {
+/// A sentence about a file, and details. Reads from it, so call it from a worker, and not for files that are only in the cloud.
+pub fn look_inside(path: &Path) -> (Option<String>, Vec<Fact>) {
+    let mut facts = open(path).map_or_else(Vec::new, |mut file| media::facts(&mut file));
+    let (text, version) = program(path);
+    facts.extend(version.map(|v| Fact::new("Version", v)));
+    facts.extend(downloaded_from(path).map(|site| Fact::new("Downloaded from", site)));
+    (text.or_else(|| hidden_kind(path)), facts)
+}
+
+fn open(path: &Path) -> Option<File> {
+    let flags = (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0;
+    OpenOptions::new().read(true).custom_flags(flags).open(path).ok()
+}
+
+/// The site a file came from, which browsers note next to it.
+fn downloaded_from(path: &Path) -> Option<String> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let mut bytes = Vec::new();
+    open(Path::new(&stream))?.take(16 << 10).read_to_end(&mut bytes).ok()?;
+    let note = String::from_utf8_lossy(&bytes);
+    // The page says more than the server that only stores the file.
+    ["ReferrerUrl=", "HostUrl="].iter().find_map(|key| site(note.lines().find_map(|l| l.strip_prefix(key))?))
+}
+
+/// "github.com" from an address. Only the site, because the rest can hold a name or a key.
+fn site(address: &str) -> Option<String> {
+    let rest = address.trim().strip_prefix("https://").or_else(|| address.trim().strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#', '\\']).next()?.rsplit('@').next()?.split(':').next()?;
+    let fine = host.contains('.') && host.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-');
+    text::clean(host.strip_prefix("www.").unwrap_or(host), 60).filter(|_| fine)
+}
+
+fn hidden_kind(path: &Path) -> Option<String> {
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    if ["exe", "dll", "sys", "ocx", "scr", "cpl", "msix"].contains(&ext.as_str()) {
-        return version(path);
-    }
     // A familiar extension already says it.
     if crate::kinds::kind_of(&ext) != crate::kinds::Kind::Other && !["dat", "bin", "data", "bak", "old"].contains(&ext.as_str()) {
         return None;
     }
     let mut start = Vec::new();
-    let file: File = OpenOptions::new()
-        .read(true)
-        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
-        .open(path)
-        .ok()?;
-    file.take(64).read_to_end(&mut start).ok()?;
+    open(path)?.take(64).read_to_end(&mut start).ok()?;
     kind_of_bytes(&start).map(|kind| format!("Inside, this is {kind}."))
 }
 
@@ -73,8 +99,14 @@ fn kind_of_bytes(start: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// "Blender by Blender Foundation", from the details that Explorer shows too.
-fn version(path: &Path) -> Option<String> {
+/// "Blender by Blender Foundation" and its version, from the details that Explorer shows too.
+fn program(path: &Path) -> (Option<String>, Option<String>) {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let is_program = ["exe", "dll", "sys", "ocx", "scr", "cpl"].contains(&ext.as_str());
+    is_program.then(|| described(path)).flatten().map_or((None, None), |(text, version)| (Some(text), version))
+}
+
+fn described(path: &Path) -> Option<(String, Option<String>)> {
     let name = wide(path);
     let name = PCWSTR(name.as_ptr());
     let size = unsafe { GetFileVersionInfoSizeW(name, None) };
@@ -99,14 +131,15 @@ fn version(path: &Path) -> Option<String> {
     for (language, page) in languages {
         let text = |field: &str| {
             let units = read(&format!(r"\StringFileInfo\{language:04x}{page:04x}\{field}"))?;
-            let text: String = from_wide(units).to_string_lossy().chars().filter(|c| !c.is_control()).take(100).collect();
-            Some(text.trim().to_string()).filter(|t| !t.is_empty())
+            text::clean(&from_wide(units).to_string_lossy(), 100)
         };
         let (what, product, maker) = (text("FileDescription"), text("ProductName"), text("CompanyName"));
         let Some(what) = what.or_else(|| product.clone()) else { continue };
         let of = product.filter(|p| !what.contains(p.as_str())).map_or(String::new(), |p| format!(", part of {p}"));
         let by = maker.map_or(String::new(), |m| format!(", by {}", m.trim_end_matches('.')));
-        return Some(format!("“{what}”{of}{by}."));
+        // Windows adds the name of the build after a space.
+        let version = text("ProductVersion").and_then(|v| v.split(' ').next().map(String::from));
+        return Some((format!("“{what}”{of}{by}."), version));
     }
     None
 }
@@ -119,7 +152,9 @@ mod tests {
     #[test]
     fn reads_who_made_a_program() {
         let notepad = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\kernel32.dll");
-        let text = look_inside(&notepad).unwrap();
+        let (text, facts) = look_inside(&notepad);
+        let text = text.unwrap();
+        assert!(facts.iter().any(|f| f.label == "Version" && f.value.starts_with("10.")), "{facts:?}");
         assert!(text.starts_with('“') && text.contains("Microsoft"), "{text}");
     }
 
@@ -127,13 +162,26 @@ mod tests {
     fn looks_past_the_name() {
         let dir = TestDir::new();
         let file = dir.file("cache.dat", b"SQLite format 3\0and more");
-        assert_eq!(look_inside(&file).unwrap(), "Inside, this is a database that a program keeps.");
+        assert_eq!(look_inside(&file).0.unwrap(), "Inside, this is a database that a program keeps.");
         assert_eq!(kind_of_bytes(b"\0\0\0\x18ftypmp42"), Some("a video, or a picture made like one"));
         for bytes in [&b""[..], b"R", b"RIFF", b"RIFF1234", b"hello world"] {
             assert_eq!(kind_of_bytes(bytes), None);
         }
-        assert_eq!(look_inside(&dir.file("fake.exe", b"MZ nothing")), None);
-        assert_eq!(look_inside(&dir.file("a.mp4", b"PK\x03\x04")), None);
-        assert_eq!(look_inside(&dir.path("missing.dat")), None);
+        assert_eq!(look_inside(&dir.file("fake.exe", b"MZ nothing")), (None, vec![]));
+        assert_eq!(look_inside(&dir.file("a.mp4", b"PK\x03\x04")), (None, vec![]));
+        assert_eq!(look_inside(&dir.path("missing.dat")), (None, vec![]));
+    }
+
+    #[test]
+    fn knows_where_a_file_came_from() {
+        let dir = TestDir::new();
+        let file = dir.file("a.bin", b"x");
+        let note = "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://www.github.com/a?key=secret\r\nHostUrl=https://cdn.example.com/x\r\n";
+        std::fs::write(format!("{}:Zone.Identifier", file.display()), note).unwrap();
+        assert_eq!(look_inside(&file).1, [Fact::new("Downloaded from", "github.com")]);
+        assert_eq!(site("https://user:pass@example.com:80/x"), Some("example.com".into()));
+        for bad in ["", "about:internet", "https://", "https://localhost/x", "file:///C:/a.b", "https://a b.c/"] {
+            assert_eq!(site(bad), None, "{bad}");
+        }
     }
 }

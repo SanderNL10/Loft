@@ -224,6 +224,7 @@ component TypeLine inherits Pressable {
 
 // What the selected entry is, whether it can go, and the two things people do next.
 component SelectionCard inherits Rectangle {
+    vertical-stretch: 0;
     border-radius: 14px;
     background: Theme.raised;
     VerticalLayout {
@@ -240,26 +241,55 @@ component SelectionCard inherits Rectangle {
                 if App.selection-detail != "": Label { text: App.selection-detail; font-size: Theme.small; }
             }
         }
-        if App.selection-path != "": Text {
-            text: App.selection-path;
-            color: Theme.soft;
-            font-size: Theme.small;
-            wrap: char-wrap;
-            overflow: elide;
-            max-height: 50px;
-        }
-        if App.known-text != "": VerticalLayout {
-            spacing: 3px;
-            if App.known-title != "": Text {
-                text: App.known-title;
-                color: App.known-keep ? Theme.danger : Theme.text;
-                font-size: Theme.body;
-                font-weight: 600;
-                wrap: word-wrap;
+        Rectangle {
+            vertical-stretch: 0;
+            height: min(about.preferred-height, Theme.room);
+            details := Flickable {
+                height: 100%;
+                content-height: about.preferred-height;
+                about := VerticalLayout {
+                    spacing: 8px;
+                    if App.selection-path != "": Text {
+                        text: App.selection-path;
+                        color: Theme.soft;
+                        font-size: Theme.small;
+                        wrap: char-wrap;
+                        overflow: elide;
+                        max-height: 50px;
+                    }
+                    if App.known-text != "": VerticalLayout {
+                        spacing: 3px;
+                        if App.known-title != "": Text {
+                            text: App.known-title;
+                            color: App.known-keep ? Theme.danger : Theme.text;
+                            font-size: Theme.body;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text { text: App.known-text; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                    if App.known-facts.length > 0: VerticalLayout {
+                        padding-top: 2px;
+                        spacing: 4px;
+                        for fact in App.known-facts: HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: fact.label; width: 78px; color: Theme.soft; font-size: Theme.small; wrap: word-wrap; }
+                            Text { text: fact.value; horizontal-stretch: 1; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                        }
+                    }
+                    if App.known-text == "" && App.selection-locked != "": Text { text: App.selection-locked + "."; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                }
             }
-            Text { text: App.known-text; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+            // Shows that there is more below.
+            if about.preferred-height > Theme.room: Rectangle {
+                x: parent.width + 5px;
+                y: -details.content-y / about.preferred-height * parent.height;
+                width: 3px;
+                height: parent.height * parent.height / about.preferred-height;
+                border-radius: 1.5px;
+                background: Theme.soft;
+            }
         }
-        if App.known-text == "" && App.selection-locked != "": Text { text: App.selection-locked + "."; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
         if App.selection-real: VerticalLayout {
             padding-top: 4px;
             spacing: 6px;
@@ -294,7 +324,7 @@ component PanelTitle inherits HorizontalLayout {
 
 // The kinds of files, what grew, and the selected entry.
 export component SidePanel inherits Rectangle {
-    width: 226px;
+    width: 250px;
     VerticalLayout {
         padding-bottom: 14px;
         PanelTitle { text: "All files by kind"; }

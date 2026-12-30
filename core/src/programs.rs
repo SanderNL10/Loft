@@ -14,6 +14,7 @@ use windows::Win32::System::Registry::{
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::ops::{self, Guard, from_wide, parts, wide};
+use crate::text;
 
 /// Far more than any PC has. The lists come from files and keys that every program can write.
 const MOST: usize = 10_000;
@@ -35,6 +36,18 @@ pub struct Program {
     pub store: Store,
     /// Its folder, as `ops::parts` gives it. Empty when unknown.
     place: Vec<String>,
+    /// Empty when unknown, just like the day it was installed.
+    pub version: String,
+    pub installed: String,
+    /// When Steam last started it, in seconds since 1970. 0 when unknown.
+    pub played: i64,
+}
+
+impl Program {
+    /// Whether this is its own folder, and not something in it.
+    pub(crate) fn is_at(&self, path: &[String]) -> bool {
+        self.place == path
+    }
 }
 
 #[derive(Debug, Default)]
@@ -46,9 +59,7 @@ pub struct Programs {
 
 /// One line of ordinary text, or nothing.
 fn clean(text: &str) -> Option<String> {
-    let text: String = text.chars().filter(|c| !c.is_control()).take(LONGEST_NAME).collect();
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    text::clean(text, LONGEST_NAME)
 }
 
 /// Only letters and digits, without a version or "(x64)" at the end: "Blender 4.2" is "blender".
@@ -71,10 +82,12 @@ impl Programs {
         all
     }
 
-    fn add(&mut self, name: &str, publisher: &str, store: Store, folder: Option<&Path>) {
-        let Some(name) = clean(name).filter(|_| self.list.len() < MOST) else { return };
+    fn add(&mut self, name: &str, publisher: &str, store: Store, folder: Option<&Path>) -> Option<&mut Program> {
+        let name = clean(name).filter(|_| self.list.len() < MOST)?;
         let place = folder.and_then(parts).filter(|p| p.len() > 1).unwrap_or_default();
-        self.list.push(Program { name, publisher: clean(publisher).unwrap_or_default(), store, place });
+        let publisher = clean(publisher).unwrap_or_default();
+        self.list.push(Program { name, publisher, store, place, version: String::new(), installed: String::new(), played: 0 });
+        self.list.last_mut()
     }
 
     fn read_registry(&mut self, guard: &impl Fn(&Path) -> Option<ops::Guarded>) {
@@ -101,7 +114,11 @@ impl Programs {
                 });
                 let is_steam = folder.as_ref().is_some_and(|f| f.to_string_lossy().to_lowercase().contains(r"\steamapps\"));
                 let store = if is_steam { Store::Steam } else { Store::Windows };
-                self.add(&name, &text("Publisher").unwrap_or_default(), store, folder.as_deref());
+                let Some(program) = self.add(&name, &text("Publisher").unwrap_or_default(), store, folder.as_deref()) else { continue };
+                program.version = text("DisplayVersion").and_then(|v| clean(&v)).unwrap_or_default();
+                // "20240703"
+                let date = text("InstallDate").filter(|d| d.len() == 8).and_then(|d| d.parse::<u32>().ok());
+                program.installed = date.and_then(|d| text::day(d / 10_000, d / 100 % 100, d % 100)).unwrap_or_default();
             }
         }
     }
@@ -136,7 +153,10 @@ impl Programs {
             self.steam.insert(id, name.clone());
         }
         let folder = field("installdir").map(|dir| library.join("common").join(dir));
-        self.add(&name, "", Store::Steam, folder.as_deref());
+        let played = field("lastplayed").and_then(|t| t.parse().ok()).unwrap_or(0);
+        if let Some(game) = self.add(&name, "", Store::Steam, folder.as_deref()) {
+            game.played = played;
+        }
     }
 
     fn read_epic(&mut self, guard: &impl Fn(&Path) -> Option<ops::Guarded>) {
@@ -152,7 +172,7 @@ impl Programs {
             let Some(text) = read_text(&entry.path()) else { continue };
             let Ok(game) = serde_json::from_str::<Manifest>(&text) else { continue };
             if guard(&game.install_location).is_none_or(|g| g.0 == Guard::Program) {
-                self.add(&game.display_name, "", Store::Epic, Some(&game.install_location));
+                let _ = self.add(&game.display_name, "", Store::Epic, Some(&game.install_location));
             }
         }
     }
@@ -160,7 +180,24 @@ impl Programs {
     /// The program that this lower-case path is part of.
     pub(crate) fn owner(&self, path: &[String]) -> Option<&Program> {
         let ours = self.list.iter().filter(|p| !p.place.is_empty() && path.starts_with(&p.place));
-        ours.max_by_key(|p| p.place.len())
+        // Steam games are in the registry too, but only Steam knows when they were played.
+        ours.max_by_key(|p| (p.place.len(), p.played))
+    }
+
+    /// Whether nothing is known, such as before the lists are read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The program that a file like "ChromeSetup.exe" installs, when it is on this PC.
+    pub(crate) fn installed_by(&self, installer: &str) -> Option<&Program> {
+        let wanted = plain(installer);
+        // "chrome" of Google is "Google Chrome".
+        let maker = |p: &Program| plain(p.publisher.split_whitespace().next().unwrap_or_default());
+        self.list.iter().filter(|_| wanted.len() >= 3).find(|p| {
+            let name = plain(&p.name);
+            name == wanted || name.strip_prefix(&maker(p)).is_some_and(|rest| rest == wanted)
+        })
     }
 
     /// The program or publisher that a folder is named after, for the settings programs keep.
@@ -173,6 +210,15 @@ impl Programs {
         by_name.or_else(|| self.list.iter().find(|p| plain(&p.publisher) == wanted).map(|p| p.publisher.as_str()))
     }
 
+    /// Like `named`, and "Firefox" of Mozilla is "Mozilla Firefox".
+    pub(crate) fn product(&self, folder: &str) -> Option<&str> {
+        self.installed_by(folder).map(|p| p.name.as_str()).or_else(|| self.named(folder))
+    }
+
+    pub(crate) fn has_steam_games(&self) -> bool {
+        !self.steam.is_empty()
+    }
+
     pub(crate) fn steam_game(&self, id: &str) -> Option<&str> {
         self.steam.get(&id.parse().ok()?).map(String::as_str)
     }
@@ -183,7 +229,7 @@ impl Programs {
         all.add("Blender 4.2", "Blender Foundation", Store::Windows, Some(Path::new(r"C:\Program Files\Blender Foundation\Blender 4.2")));
         all.add("Discord", "Discord Inc.", Store::Windows, None);
         all.add("Rocket League", "", Store::Epic, Some(Path::new(r"D:\Epic\rocketleague")));
-        let manifest = "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"installdir\"\t\t\"Counter-Strike Global Offensive\"\n}";
+        let manifest = "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"installdir\"\t\t\"Counter-Strike Global Offensive\"\n\t\"LastPlayed\"\t\t\"1000000000\"\n}";
         all.add_steam_game(Path::new(r"D:\SteamLibrary\steamapps"), manifest);
         all
     }
@@ -268,6 +314,8 @@ mod tests {
         assert_eq!(all.named("discord"), Some("Discord"));
         assert_eq!(all.named("Blender"), Some("Blender 4.2"));
         assert_eq!(all.named("Blender Foundation"), Some("Blender Foundation"));
+        let by = |name: &str| all.installed_by(name).map(|p| p.name.as_str());
+        assert_eq!((by("discord"), by("blender"), by("4.2"), by("foundation")), (Some("Discord"), Some("Blender 4.2"), None, None));
         assert_eq!((all.named("disc"), all.named("a")), (None, None));
         assert_eq!((plain("7-Zip 26.06 (x64)"), plain("2048")), ("7zip".to_string(), "2048".to_string()));
     }

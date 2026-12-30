@@ -1,16 +1,20 @@
 //! Plain answers to "what is this, and can I delete it?" for well-known large files and folders.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::index::{Index, NodeId, ROOT, flags};
 use crate::ops::parts;
-use crate::programs::{Programs, Store};
+use crate::programs::{Program, Programs, Store};
+use crate::{shape, text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Deleting it does no lasting harm.
     Safe,
+    /// There is good reason to think that it is not needed anymore.
+    Likely,
     /// Another program or a Windows setting removes it properly.
     Setting,
     /// Deleting it breaks something.
@@ -26,11 +30,44 @@ pub struct Answer {
     pub text: String,
     /// Worth pointing out to someone who needs space.
     pub spare: bool,
+    /// What gave it away, to follow "Known from".
+    pub from: &'static str,
+    /// Whether it also holds for everything in the folder.
+    pub whole: bool,
+    pub facts: Vec<Fact>,
+}
+
+/// One short detail, such as the length of a video.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fact {
+    pub label: &'static str,
+    pub value: String,
+}
+
+impl Fact {
+    pub fn new(label: &'static str, value: impl Into<String>) -> Self {
+        Self { label, value: value.into() }
+    }
 }
 
 impl Answer {
-    fn new(verdict: Verdict, text: impl Into<String>) -> Self {
-        Self { verdict, text: text.into(), spare: verdict == Verdict::Safe }
+    pub(crate) fn new(verdict: Verdict, text: impl Into<String>) -> Self {
+        let spare = matches!(verdict, Verdict::Safe | Verdict::Likely);
+        Self { verdict, text: text.into(), spare, from: "where it is", whole: false, facts: Vec::new() }
+    }
+
+    pub(crate) fn from(self, from: &'static str) -> Self {
+        Self { from, ..self }
+    }
+
+    pub(crate) fn whole(self) -> Self {
+        Self { whole: true, ..self }
+    }
+
+    /// The same for something in the folder. What is safe to delete as a whole may not be in parts.
+    fn inside(self, folder: &str) -> Self {
+        let verdict = if self.verdict == Verdict::Safe { Verdict::About } else { self.verdict };
+        Self { verdict, text: format!("Inside “{folder}”. {}", self.text), spare: false, facts: Vec::new(), ..self }
     }
 }
 
@@ -52,6 +89,12 @@ pub struct Known {
     /// Gives way to the name of the program or game.
     general: bool,
     near: Option<Near>,
+}
+
+impl Known {
+    fn answer(&self) -> Answer {
+        Answer { spare: self.spare, ..Answer::new(self.verdict, self.text).from("Loft's list of known places") }
+    }
 }
 
 const fn known(place: &'static str, verdict: Verdict, text: &'static str) -> Known {
@@ -302,6 +345,18 @@ const ALL: &[Known] = &[
         Verdict::Safe,
         "Downloaded AI models. Programs download the ones they need again.",
     ),
+    known(r"\desktop.ini", Verdict::About, "Tells Windows how to show this folder, such as its name and icon."),
+    known(r"\thumbs.db", Verdict::Safe, "Small previews of the pictures in this folder. Windows makes them again."),
+    spare(r"\.lmstudio\models", "AI models of LM Studio. Remove the ones you do not use in LM Studio."),
+    known(r"?:\program files\dotnet", Verdict::Setting, "Programs made with .NET need this. Uninstall versions in Settings, Apps."),
+    known(r"?:\program files (x86)\dotnet", Verdict::Setting, "Programs made with .NET need this. Uninstall versions in Settings, Apps."),
+    known(r"?:\program files (x86)\windows kits", Verdict::Setting, "Tools for making Windows programs. Uninstall the Windows SDK in Settings, Apps."),
+    general(r":\users", Verdict::About, "The files and settings of everyone who uses this PC."),
+    general(r":\programdata", Verdict::About, "Data that programs keep for all accounts on this PC."),
+    general(r"\appdata", Verdict::About, "Settings and data of your programs. Look inside for what is large."),
+    general(r"\appdata\local", Verdict::About, "Data and caches of your programs on this PC. Look inside for what is large."),
+    general(r"\appdata\locallow", Verdict::About, "Data of games and browsers. Saved games are often in here."),
+    general(r"\appdata\roaming", Verdict::About, "Settings and data of your programs. Look inside for what is large."),
     spare(r"\.ollama\models", "AI models of Ollama. Remove one with \"ollama rm\"."),
 ];
 
@@ -336,6 +391,7 @@ const CACHES: &[&str] = &[
 /// Folders that stores put their games in, how to call one, and where to uninstall it.
 const GAMES: &[(&str, &str, &str)] = &[
     ("epic games", "an Epic game", "the Epic Games Launcher"),
+    ("epicgames", "an Epic game", "the Epic Games Launcher"),
     ("xboxgames", "an Xbox game", "the Xbox app"),
     ("gog games", "a GOG game", "GOG Galaxy"),
     ("riot games", "a Riot game", "Settings, Apps"),
@@ -356,16 +412,21 @@ fn by_place(shown: &[String], low: &[String], programs: &Programs) -> Option<Ans
         match kind {
             "common" => {
                 let (_, folder) = after(i + 1)?;
-                let name = programs.owner(low).map_or(folder, |p| &p.name);
-                return Some(Answer::new(Setting, format!("Part of {name}, a Steam game. Uninstall it in Steam.")));
+                let owner = programs.owner(low);
+                let name = owner.map_or(folder, |p| &p.name);
+                let from = if owner.is_some() { "Steam's list of games" } else { "where it is" };
+                return Some(Answer::new(Setting, format!("Part of {name}, a Steam game. Uninstall it in Steam.")).from(from));
             }
             "workshop" => {
                 let name = game(i + 3)?;
                 return Some(Answer::new(Setting, format!("Workshop items for {name}. Unsubscribe from them in Steam.")));
             }
             "shadercache" => {
-                let name = game(i + 2)?;
-                let text = format!("Prepared graphics for {name}. Steam makes it again, and the game may stutter until then.");
+                let name = game(i + 2);
+                if name.is_none() && programs.has_steam_games() && low.get(i + 2)?.parse::<u32>().is_ok() {
+                    return Some(Answer::new(Safe, "Prepared graphics for a Steam game that is not installed.").from("Steam's list of games"));
+                }
+                let text = format!("Prepared graphics for {}. Steam makes it again, and the game may stutter until then.", name?);
                 return Some(Answer::new(Safe, text));
             }
             "downloading" => {
@@ -386,11 +447,20 @@ fn by_place(shown: &[String], low: &[String], programs: &Programs) -> Option<Ans
             Store::Steam => "Steam",
             Store::Epic => "the Epic Games Launcher",
         };
-        return Some(Answer::new(Setting, format!("Part of {}{by}. Uninstall it in {place}.", program.name)));
+        let from = match program.store {
+            Store::Windows => "installed programs",
+            Store::Steam => "Steam's list of games",
+            Store::Epic => "Epic's list of games",
+        };
+        return Some(Answer::new(Setting, format!("Part of {}{by}. Uninstall it in {place}.", program.name)).from(from));
     }
     for (folder, what, place) in GAMES {
         let Some(i) = at(folder) else { continue };
-        let i = if *folder == "ubisoft game launcher" && after(i).is_some_and(|a| a.0 == "games") { i + 1 } else { i };
+        let i = match after(i) {
+            Some(("games", _)) if *folder == "ubisoft game launcher" => i + 1,
+            _ if *folder == "ubisoft game launcher" => continue,
+            _ => i,
+        };
         if let Some((low_name, name)) = after(i).filter(|a| !["launcher", "riot client"].contains(&a.0)) {
             // A single file next to the games is not one.
             if low.len() > i + 2 || !low_name.contains('.') {
@@ -412,7 +482,8 @@ fn by_place(shown: &[String], low: &[String], programs: &Programs) -> Option<Ans
         if folder == "common files" {
             return Some(Answer::new(Setting, "Parts that several installed programs share. Uninstalling the programs removes them."));
         }
-        let name = programs.named(folder).unwrap_or(name);
+        // "Google\Chrome" is Chrome.
+        let name = after(2).and_then(|(_, sub)| programs.product(sub)).or_else(|| programs.product(folder)).unwrap_or(name);
         return Some(Answer::new(Setting, format!("Part of {name}. Uninstall it in Settings, Apps.")));
     }
 
@@ -434,15 +505,34 @@ fn by_place(shown: &[String], low: &[String], programs: &Programs) -> Option<Ans
         if folder == "package cache" || folder == "microsoft" && low[i] == "programdata" {
             return Some(Answer::new(Leave, "Windows and Microsoft programs keep their data here."));
         }
+        // A browser keeps this for a website, which can hold more than copies.
+        if let Some(site) = low.iter().find_map(|p| p.strip_prefix("https+++")) {
+            let site = site.split(['^', '+']).next().unwrap_or(site);
+            return Some(Answer::new(About, format!("Data that the website {site} keeps in your browser. Deleting it can sign you out or lose offline work.")));
+        }
         // "Google\Chrome" is Chrome, while "Discord\Cache" is Discord.
         let deeper = after(i + 1).filter(|_| low.len() > i + 2);
-        let product = deeper.and_then(|(_, sub)| programs.named(sub)).filter(|_| programs.named(folder).is_none_or(|n| n != name));
+        let product = deeper.and_then(|(_, sub)| programs.product(sub)).filter(|_| programs.installed_by(folder).is_none());
         let who = product.or_else(|| programs.named(folder)).unwrap_or(name);
         if low.len() > i + 2 && CACHES.contains(&last) {
             let text = format!("Copies that {who} keeps to be faster. Close it first, then delete them. It makes them again.");
             return Some(Answer::new(Safe, text));
         }
         let text = format!("Settings and data of {who}. Deleting them resets it, and can lose what you saved in it.");
+        return Some(Answer::new(About, text));
+    }
+
+    // Tools keep their things in the folder of the user: "C:\Users\a\.codex".
+    if let Some(folder) = shown.get(3).filter(|f| low[1] == "users" && f.starts_with('.') && f.len() > 2) {
+        let text = match low[3].as_str() {
+            ".cache" => "Downloads and copies that tools keep to be faster. Most tools get them again when needed.".to_string(),
+            ".config" | ".local" => "Settings, data and programs of command line tools.".to_string(),
+            _ => {
+                let name = folder.trim_start_matches('.');
+                let name = programs.product(name).map_or_else(|| shape::title(name), String::from);
+                format!("Settings and data of {name}. Deleting them resets it, and can lose what you saved in it.")
+            }
+        };
         return Some(Answer::new(About, text));
     }
 
@@ -472,21 +562,32 @@ const FILES: &[(&str, Verdict, &str)] = &[
     ("log", Verdict::About, "Notes that a program keeps about what it did. They can usually go."),
 ];
 
-fn by_file(low: &[String]) -> Option<Answer> {
+fn by_file(low: &[String], programs: &Programs) -> Option<Answer> {
     let (name, folders) = low.split_last()?;
     let ext = name.rsplit_once('.')?.1;
+    // Only with such a name, because a program that needs no installing can be called the same.
+    // Programs keep installers of their own to repair and uninstall with, so those of the user must be elsewhere.
+    let kept = |f: &String| {
+        f.starts_with('$') || ["appdata", "programdata", "windows", "program files", "program files (x86)", "package cache", "steamapps"].contains(&f.as_str())
+    };
+    let is_installer = ["setup", "install"].iter().any(|w| name.contains(w)) || ext == "msi";
+    if is_installer && !folders.iter().any(kept) {
+        if let Some(program) = shape::installer_of(name).and_then(|n| programs.installed_by(&n)).filter(|p| !p.is_at(folders)) {
+            let text = format!("Installs {}, which is already on this PC. You probably do not need this anymore.", program.name);
+            return Some(Answer::new(Verdict::Likely, text).from("its name and installed programs"));
+        }
+    }
     if ["exe", "msi", "msix", "msixbundle", "appx", "appxbundle"].contains(&ext) && folders.iter().any(|f| f == "downloads") {
-        return Some(Answer::new(Verdict::About, "A downloaded program or installer. Once it is installed, you usually do not need this anymore."));
+        return Some(Answer::new(Verdict::About, "A downloaded program or installer. Once it is installed, you usually do not need this anymore.").from("its type"));
     }
     let (_, verdict, text) = FILES.iter().find(|(all, ..)| all.split(' ').any(|e| e == ext))?;
-    Some(Answer::new(*verdict, *text))
+    Some(Answer::new(*verdict, *text).from("its type"))
 }
 
 fn explain_path(path: &Path, is_file: bool, near: impl Fn(Near) -> bool, programs: &Programs) -> Option<Answer> {
     let known = listed(path, near);
-    let from_list = |k: &Known| Answer { verdict: k.verdict, text: k.text.into(), spare: k.spare };
     if let Some(known) = known.filter(|k| !k.general) {
-        return Some(from_list(known));
+        return Some(known.answer());
     }
     let low = parts(path)?;
     let text = path.to_string_lossy();
@@ -496,32 +597,158 @@ fn explain_path(path: &Path, is_file: bool, near: impl Fn(Near) -> bool, program
     if shown.len() != low.len() {
         shown.clone_from(&low);
     }
-    let file = is_file.then(|| by_file(&low)).flatten();
+    let file = is_file.then(|| by_file(&low, programs)).flatten();
     // What must not be lost counts for more than where it is.
-    if file.as_ref().is_some_and(|f| f.verdict == Verdict::Leave) {
+    if file.as_ref().is_some_and(|f| matches!(f.verdict, Verdict::Leave | Verdict::Likely)) {
         return file;
     }
     by_place(&shown, &low, programs)
         .filter(|place| place.verdict != Verdict::About || file.is_none())
         .or(file)
-        .or_else(|| known.map(from_list))
+        .or_else(|| known.map(Known::answer))
 }
+
+/// A game that was not played, or data that was not touched, for this long is worth a look.
+const UNPLAYED: i64 = text::YEAR / 2;
+const UNTOUCHED: i64 = text::YEAR;
+/// How far up to look for a folder that explains what is in it.
+const LEVELS: usize = 8;
+
+/// Data in AppData that no installed program seems to use anymore.
+fn left_over(index: &Index, id: NodeId, low: &[String], programs: &Programs, now: i64) -> Option<Answer> {
+    let [.., appdata, kind, folder] = low else { return None };
+    let is_data = appdata == "appdata" && ["local", "locallow", "roaming"].contains(&kind.as_str());
+    if !is_data || !index.is_folder(id) || programs.is_empty() || folder.contains("microsoft") || folder.contains("windows") {
+        return None;
+    }
+    let mut names = vec![folder.clone()];
+    names.extend(index.children(id).iter().filter(|&&c| index.is_folder(c)).take(50).map(|&c| index.name(c)));
+    if names.iter().any(|n| programs.named(n).is_some()) {
+        return None;
+    }
+    let newest = text::unix(shape::newest(index, id)?);
+    if newest <= 0 || now - newest < UNTOUCHED {
+        return None;
+    }
+    let text = format!(
+        "Settings and data of {}. Nothing in it changed since {}, and no installed program has that name. It may be left over, but look for saved games or projects first.",
+        index.name(id),
+        text::ago(newest, now)
+    );
+    let answer = Answer::new(Verdict::About, text).from("its age and installed programs");
+    Some(Answer { spare: true, ..answer })
+}
+
+/// What the folders around the entries are, so that thousands of files in one folder ask only once.
+type Shapes = HashMap<NodeId, Option<Answer>>;
 
 /// What an entry of a scan is, and whether it can go.
 pub fn explain(index: &Index, id: NodeId, programs: &Programs) -> Option<Answer> {
+    explain_all(index, &[id], programs).next()
+}
+
+/// The answers for many entries, without those that nothing is known about.
+pub fn explain_all<'a>(index: &'a Index, ids: &'a [NodeId], programs: &'a Programs) -> impl Iterator<Item = Answer> + 'a {
+    let (now, mut shapes) = (text::now(), Shapes::new());
+    ids.iter().filter_map(move |&id| explain_at(index, id, programs, now, &mut shapes))
+}
+
+fn explain_at(index: &Index, id: NodeId, programs: &Programs, now: i64, shapes: &mut Shapes) -> Option<Answer> {
     let has = |folder: NodeId, name: &str| index.children(folder).iter().any(|&c| index.os_name(c).eq_ignore_ascii_case(name));
-    let near = |near: Near| match near {
-        Near::Inside(name) => has(id, name),
-        Near::Beside(name) => id != ROOT && has(index.parent(id), name),
+    let near = |id: NodeId| {
+        move |near: Near| match near {
+            Near::Inside(name) => has(id, name),
+            Near::Beside(name) => id != ROOT && has(index.parent(id), name),
+        }
     };
     if index.has(id, flags::SYNTHETIC) {
         return None;
     }
-    explain_path(&index.path(id)?, !index.is_folder(id), near, programs)
+    let path = index.path(id)?;
+    let is_folder = index.is_folder(id);
+    let mut answer = explain_path(&path, !is_folder, near(id), programs);
+    let low = parts(&path).unwrap_or_default();
+    // Saved games are often next to what can be downloaded again.
+    let saves = ["saves", "savegames", "savegame", "savedata", "saved games"];
+    let in_saves = low.iter().skip(1).any(|p| saves.contains(&p.as_str()) && (answer.is_some() || p == "saved games"));
+    let saved = in_saves.then(|| Answer::new(Verdict::Leave, "Saved games. Without a copy you lose your progress."));
+    if saved.is_some() && answer.as_ref().is_some_and(|a| a.verdict == Verdict::Setting) {
+        return saved;
+    }
+    if let (Some(answer), Some(game)) = (&mut answer, programs.owner(&low).filter(|p| p.is_at(&low))) {
+        // This is all of it.
+        if let Some(rest) = answer.text.strip_prefix("Part of ") {
+            answer.text = rest.to_string();
+        }
+        if game.played > 0 && now - game.played > UNPLAYED {
+            let ago = text::ago(game.played, now);
+            answer.text = format!("You last played {} {ago}. Uninstall it in Steam if you are done with it.", game.name);
+            answer.spare = true;
+        }
+    }
+    if index.has(id, flags::LINK) || id == ROOT || answer.as_ref().is_some_and(|a| a.verdict != Verdict::About) {
+        return answer;
+    }
+    let own = if is_folder { shape::folder(index, id) } else { shape::file(index, id) };
+    // What must not be lost counts for more than where it is.
+    if own.as_ref().is_some_and(|o| o.verdict == Verdict::Leave) {
+        return own;
+    }
+    let above = || std::iter::successors(Some(index.parent(id)), |&up| (up != ROOT).then(|| index.parent(up))).take_while(|&up| up != ROOT).take(LEVELS);
+    let mut around = above().filter_map(|up| {
+        let shape = shapes.entry(up).or_insert_with(|| shape::folder(index, up).filter(|a| a.whole));
+        shape.as_ref().map(|a| a.clone().inside(&index.name(up)))
+    });
+    // The nearest one counts, unless one further up must not be lost.
+    let first = around.next();
+    let is_kept = |a: &Answer| a.verdict == Verdict::Leave;
+    let kept = first.clone().filter(is_kept).or_else(|| around.find(is_kept));
+    kept.or(saved)
+        .or_else(|| left_over(index, id, &low, programs, now))
+        .or(answer)
+        .or_else(|| {
+            above().find_map(|up| {
+                let known = listed(&index.path(up)?, near(up)).filter(|k| !k.general)?;
+                Some(known.answer().inside(&index.name(up)))
+            })
+        })
+        .or(own)
+        .or(first)
+}
+
+/// Short details from the scan and the lists of programs, to go with an answer.
+pub fn facts(index: &Index, id: NodeId, programs: &Programs) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    if index.has(id, flags::SYNTHETIC | flags::LINK) {
+        return facts;
+    }
+    let low = index.path(id).and_then(|p| parts(&p)).unwrap_or_default();
+    let now = text::now();
+    let mut add = |label, value: &str| {
+        if !value.is_empty() {
+            facts.push(Fact::new(label, value));
+        }
+    };
+    if let Some(Program { version, installed, played, .. }) = programs.owner(&low).filter(|p| p.is_at(&low)) {
+        add("Version", version);
+        add("Installed", installed);
+        if *played > 0 {
+            add("Last played", &text::ago(*played, now));
+        }
+        add("Made with", shape::made_with(index, id).unwrap_or_default());
+    }
+    if index.is_folder(id) && id != ROOT {
+        let newest = shape::newest(index, id).map_or(0, text::unix);
+        if newest > 0 {
+            add("Last change", &text::ago(newest, now));
+        }
+    }
+    facts
 }
 
 /// Places of at least `least` bytes that can usually go, largest first.
 pub fn find(index: &Index, programs: &Programs, least: u64) -> Vec<(NodeId, Answer)> {
+    let (now, mut shapes) = (text::now(), Shapes::new());
     let mut found = Vec::new();
     let mut stack = vec![ROOT];
     while let Some(folder) = stack.pop() {
@@ -530,7 +757,7 @@ pub fn find(index: &Index, programs: &Programs, least: u64) -> Vec<(NodeId, Answ
             if index.has(id, flags::LINK | flags::SYNTHETIC) {
                 continue;
             }
-            match explain(index, id, programs).filter(|k| k.spare) {
+            match explain_at(index, id, programs, now, &mut shapes).filter(|k| k.spare) {
                 Some(known) => found.push((id, known)),
                 None if index.is_folder(id) => stack.push(id),
                 None => {}
@@ -638,6 +865,9 @@ mod tests {
             (r"D:\SteamLibrary\steamapps\workshop\content\730\1", Verdict::Setting, "Workshop items for Counter-Strike 2."),
             (r"C:\Program Files\Blender Foundation\Blender 4.2\blender.exe", Verdict::Setting, "Part of Blender 4.2 by Blender Foundation. Uninstall it in Settings"),
             (r"D:\Epic\rocketleague\x.upk", Verdict::Setting, "Part of Rocket League. Uninstall it in the Epic"),
+            (r"D:\EpicGames\Thing\x", Verdict::Setting, "Part of Thing, an Epic game."),
+            (r"C:\ProgramData\Ubisoft\Ubisoft Game Launcher\patch", Verdict::About, "Settings and data of Ubisoft."),
+            (r"D:\SteamLibrary\steamapps\shadercache\999", Verdict::Safe, "Prepared graphics for a Steam game that is not installed."),
             (r"D:\XboxGames\Forza Horizon 5\Content", Verdict::Setting, "Part of Forza Horizon 5, an Xbox game."),
             (r"C:\Program Files\Unheard Of\x.dll", Verdict::Setting, "Part of Unheard Of. Uninstall it in Settings"),
             (r"C:\Program Files", Verdict::Setting, "Installed programs."),
@@ -659,7 +889,10 @@ mod tests {
         assert!(verdict == Verdict::About && text.starts_with("Settings and data of Unheard Of."), "{text}");
         // A folder of the user that only has such a name is not a cache.
         assert_eq!(say(r"D:\work\cache", false).1, "");
-        assert_eq!(say(r"C:\Users\a\AppData\Local", false).1, "");
+        assert!(say(r"C:\Users\a\AppData\Local", false).1.starts_with("Data and caches"));
+        assert!(say(r"C:\Users\a\.unheard\x", false).1.starts_with("Settings and data of Unheard."));
+        let site = say(r"C:\Users\a\AppData\Roaming\Mozilla\Firefox\Profiles\x\storage\default\https+++mail.example.com^part=1\cache", false);
+        assert!(site.0 == Verdict::About && site.1.contains("the website mail.example.com keeps"), "{}", site.1);
         assert!(say(r"C:\Users\a\OneDrive - Firm\x.docx", true).1.contains("your OneDrive"));
     }
 
@@ -669,9 +902,95 @@ mod tests {
         assert!(say(r"C:\Users\a\Downloads\film.mkv.crdownload", true).1.starts_with("An unfinished download"));
         assert_eq!(say(r"C:\Users\a\AppData\Local\Vm\disk.vhdx", true).0, Verdict::Leave);
         assert_eq!(say(r"C:\Users\a\AppData\Roaming\App\passwords.kdbx", true).0, Verdict::Leave);
+        assert_eq!(say(r"D:\Installers\DiscordSetup.exe", true).0, Verdict::Likely);
+        for kept in [r"C:\ProgramData\Package Cache\{1}\discord.msi", r"C:\Users\a\AppData\Roaming\X\discord.msi", r"C:\Program Files\X\DiscordSetup.exe"] {
+            assert_ne!(say(kept, true).0, Verdict::Likely, "{kept}");
+        }
         for (path, is_file) in [(r"D:\a\backup.old", false), (r"D:\film.mkv", true), (r"D:\noext", true), (r"\\?\x", true), ("", true)] {
             assert_eq!(say(path, is_file).1, "", "{path}");
         }
+    }
+
+    /// Entries as (path, FILETIME). A path that ends in `\\` is a folder.
+    fn scan(paths: &[(&str, i64)]) -> Index {
+        let mut b = IndexBuilder::new(r"C:\".into());
+        let mut made = std::collections::HashMap::new();
+        for (path, modified) in paths {
+            let (mut at, mut so_far) = (ROOT, String::new());
+            let parts: Vec<&str> = path.split('\\').collect();
+            for (i, part) in parts.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+                so_far += &format!(r"\{part}");
+                let folder = i + 1 < parts.len();
+                let (size, flags) = if folder { (0, flags::FOLDER) } else { (500, 0) };
+                let meta = Meta { size, on_disk: size, modified: *modified, flags };
+                at = *made.entry(so_far.clone()).or_insert_with(|| b.add(at, part.as_ref(), meta));
+            }
+        }
+        b.finish()
+    }
+
+    fn at(index: &Index, path: &str) -> NodeId {
+        path.split('\\').fold(ROOT, |up, name| *index.children(up).iter().find(|&&c| index.name(c) == name).unwrap())
+    }
+
+    const NOW: i64 = 1_700_000_000;
+    const fn filetime(unix: i64) -> i64 {
+        (unix + 11_644_473_600) * 10_000_000
+    }
+
+    #[test]
+    fn reasons_from_what_is_around() {
+        let (old, new) = (filetime(NOW - 3 * text::YEAR), filetime(NOW - 86_400));
+        let index = scan(&[
+            (r"Users\a\AppData\Roaming\Gone Game\save.dat", old),
+            (r"Users\a\AppData\Roaming\Busy\x.dat", new),
+            (r"Users\a\AppData\Roaming\discord\x.dat", old),
+            (r"Users\a\AppData\Roaming\.minecraft\saves\Home\level.dat", new),
+            (r"Users\a\AppData\Roaming\.minecraft\saves\Home\region\r.mca", new),
+            (r"Users\a\Downloads\DiscordSetup.exe", new),
+            (r"Users\a\Downloads\package.json", new),
+            (r"Users\a\Downloads\film.mkv", new),
+            (r"Program Files\Some Game\Saves\1.sav", new),
+            (r"code\app\Cargo.toml", new),
+            (r"code\app\src\main.rs", new),
+            (r"code\app\.git\HEAD", new),
+            (r"code\app\target\CACHEDIR.TAG", new),
+            (r"code\app\target\release\app.exe", new),
+        ]);
+        let say = |path: &str| explain_at(&index, at(&index, path), &Programs::sample(), NOW, &mut Shapes::new()).map_or((Verdict::About, String::new(), false), |a| (a.verdict, a.text, a.spare));
+        let gone = say(r"Users\a\AppData\Roaming\Gone Game");
+        assert!(gone.2 && gone.0 == Verdict::About && gone.1.contains("3 years ago") && gone.1.contains("saved games"), "{gone:?}");
+        for used in ["Busy", "discord"] {
+            assert!(!say(&format!(r"Users\a\AppData\Roaming\{used}")).2, "{used}");
+        }
+        assert_eq!(say(r"Users\a\AppData\Roaming\.minecraft\saves\Home").0, Verdict::Leave);
+        let region = say(r"Users\a\AppData\Roaming\.minecraft\saves\Home\region\r.mca");
+        assert!(region.0 == Verdict::Leave && region.1.starts_with("Inside “Home”. A Minecraft world."), "{region:?}");
+        assert!(say(r"Program Files\Some Game\Saves\1.sav").1.starts_with("Saved games."));
+        let setup = say(r"Users\a\Downloads\DiscordSetup.exe");
+        assert!(setup.0 == Verdict::Likely && setup.1.starts_with("Installs Discord"), "{setup:?}");
+        // One stray file does not turn all downloads into a project.
+        assert_eq!(say(r"Users\a\Downloads\film.mkv").1, "");
+        assert_eq!(say(r"code\app\src\main.rs").1, "Inside “app”. The source of a Rust project.");
+        assert_eq!(say(r"code\app\.git\HEAD").0, Verdict::Leave);
+        let built = say(r"code\app\target\release");
+        assert!(built.0 == Verdict::About && !built.2 && built.1.starts_with("Inside “target”. Files that Rust made"), "{built:?}");
+        assert_eq!(say(r"code\app\target").0, Verdict::Safe);
+    }
+
+    #[test]
+    fn games_nobody_plays() {
+        let mut b = IndexBuilder::new(r"D:\SteamLibrary\steamapps\common".into());
+        let folder = Meta { flags: flags::FOLDER, ..Meta::default() };
+        let game = b.add(ROOT, "Counter-Strike Global Offensive".as_ref(), folder);
+        b.add(game, "x.vpk".as_ref(), Meta { size: 9, on_disk: 9, ..Meta::default() });
+        let index = b.finish();
+        let say = |id, now| explain_at(&index, id, &Programs::sample(), now, &mut Shapes::new()).map(|a| (a.verdict, a.spare, a.text)).unwrap();
+        let (id, inner) = (at(&index, "Counter-Strike Global Offensive"), at(&index, r"Counter-Strike Global Offensive\x.vpk"));
+        let (verdict, spare, text) = say(id, 1_000_000_000 + text::YEAR * 2);
+        assert!(spare && verdict == Verdict::Setting && text.starts_with("You last played Counter-Strike 2 2 years ago."), "{text}");
+        assert!(!say(id, 1_000_000_000 + 86_400).1 && !say(inner, 1_000_000_000 + text::YEAR * 2).1);
+        assert!(facts(&index, id, &Programs::sample()).iter().any(|f| f.label == "Last played"));
     }
 
     #[test]

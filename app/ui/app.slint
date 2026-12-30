@@ -117,7 +117,8 @@ export component MainWindow inherits Window {
 
     function fit() {
         Theme.side = App.page == Page.map ? 28px : max(28px, (root.width - 1480px) / 2);
-        Theme.tall = root.height > 740px;
+        Theme.tall = root.height > 860px;
+        Theme.room = max(root.height - 504px, 64px);
     }
     property <Page> page: App.page;
     changed page => { fit(); }

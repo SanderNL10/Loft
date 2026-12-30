@@ -1,4 +1,4 @@
-import { Page, Drive, Row, ShelfBox, FileRow, TypeRow, DupeRow, GrownRow, SpareRow, DeletedRow, MenuItem, PlaceRow, Crumb, Label, Area, Change, Action, SortBy } from "data.slint";
+import { Page, Drive, Row, ShelfBox, FileRow, TypeRow, DupeRow, GrownRow, SpareRow, FactRow, DeletedRow, MenuItem, PlaceRow, Crumb, Label, Area, Change, Action, SortBy } from "data.slint";
 
 // The only link between the interface and the Rust code.
 export global App {
@@ -122,6 +122,7 @@ export global App {
     in property <string> known-title;
     in property <string> known-text;
     in property <bool> known-keep;
+    in property <[FactRow]> known-facts;
     callback act(Action);
 
     in-out property <bool> dialog-open;

@@ -152,6 +152,7 @@ pub struct RemovalPlan {
 pub fn advice(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Safe => "Safe to delete",
+        Verdict::Likely => "Probably not needed",
         Verdict::Setting => "Remove it the proper way",
         Verdict::Leave => "Leave this alone",
         Verdict::About => "",
@@ -172,7 +173,7 @@ pub fn removal_text(
         size = size.saturating_add(index.weight(id));
         files += u64::from(index.files(id));
     }
-    let known = ids.iter().filter_map(|&id| known::explain(index, id, programs));
+    let known = known::explain_all(index, ids, programs);
     // The most serious one, when there are more.
     let warning = known.filter(|k| k.verdict != Verdict::Safe).min_by_key(|k| match k.verdict {
         Verdict::Leave => 0,

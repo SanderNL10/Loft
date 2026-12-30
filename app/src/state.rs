@@ -16,13 +16,14 @@ use loft_core::history::{self, Grown};
 use loft_core::ops;
 use loft_core::recent::Batch;
 use loft_core::kinds::{KINDS, Kind};
-use loft_core::{identify, known};
+use loft_core::known::Fact;
+use loft_core::{identify, known, shape};
 use loft_core::programs::Programs;
 use loft_core::treemap::Highlight;
 use loft_core::scan::{self, Event, Progress, Scan, ScanError, ScanResult, Volume, VolumeKind};
 use loft_core::settings::{self, Settings};
 use loft_core::updater::ReleaseInfo;
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::actions::{self, Pending, Selection};
 use crate::lists::{Dupes, FilesModel};
@@ -30,7 +31,7 @@ use crate::map::MapState;
 use crate::shelf::Shelf;
 use crate::sound::{self, Sound};
 use crate::tree_model::{self, Order, TreeModel};
-use crate::{App, Drive, DriveKind, DupeRow, GrownRow, MainWindow, Page, SortBy, SpareRow, TypeRow, format, icons, win};
+use crate::{App, Drive, DriveKind, DupeRow, FactRow, GrownRow, MainWindow, Page, SortBy, SpareRow, TypeRow, format, icons, win};
 
 /// Sorting more entries than this in one go could be felt, so a worker does it.
 const SORT_HERE: usize = 20_000;
@@ -803,12 +804,16 @@ impl State {
     fn look_inside(&mut self, path: PathBuf) {
         let turn = self.look_gen;
         std::thread::spawn(move || {
-            let Some(found) = identify::look_inside(&path) else { return };
+            let (found, facts) = identify::look_inside(&path);
             ui(move |s| {
                 if turn == s.look_gen {
                     let app = s.app();
                     let known = app.get_known_text();
-                    app.set_known_text(if known.is_empty() { found } else { format!("{found} {known}") }.into());
+                    if let Some(found) = found {
+                        app.set_known_text(if known.is_empty() { found } else { format!("{found} {known}") }.into());
+                    }
+                    let rows: Vec<_> = facts.iter().map(fact_row).chain(app.get_known_facts().iter()).collect();
+                    app.set_known_facts(ModelRc::new(VecModel::from(rows)));
                 }
             });
         });
@@ -835,9 +840,22 @@ impl State {
         let folder = ids.len() == 1 && index.is_some_and(|i| i.is_folder(ids[0]) && !i.has(ids[0], flags::LINK));
         app.set_selection_folder(folder);
         let known = match (&ids[..], index) {
-            ([id], Some(i)) => known::explain(i, *id, &self.programs),
+            ([id], Some(i)) => {
+                let known = known::explain(i, *id, &self.programs);
+                let plain = i.is_folder(*id) && !i.has(*id, flags::LINK | flags::SYNTHETIC);
+                known.or_else(|| shape::mostly(i, *id).filter(|_| plain))
+            }
             _ => None,
         };
+        let mut facts = match (&ids[..], index) {
+            ([id], Some(i)) => known::facts(i, *id, &self.programs),
+            _ => Vec::new(),
+        };
+        if let Some(known) = &known {
+            facts.extend(known.facts.iter().cloned());
+            facts.push(Fact::new("Known from", known.from));
+        }
+        app.set_known_facts(ModelRc::new(VecModel::from_iter(facts.iter().map(fact_row))));
         let missing = index.is_some_and(|i| ids.len() == 1 && i.has(ids[0], flags::SYNTHETIC));
         let one = index.filter(|_| ids.len() == 1);
         app.set_selection_detail(one.map_or_else(String::new, |i| crate::map::describe(i, ids[0])).into());
@@ -994,6 +1012,10 @@ impl State {
             });
         });
     }
+}
+
+fn fact_row(fact: &Fact) -> FactRow {
+    FactRow { label: fact.label.into(), value: fact.value.as_str().into() }
 }
 
 /// A network drive also calls itself NTFS, but its file list cannot be read, and as administrator it is not even there.

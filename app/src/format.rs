@@ -1,44 +1,8 @@
 //! Sizes, counts, dates and short texts as the interface shows them.
 
+pub use loft_core::text::{count, plural, size};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-
-/// Binary units with the familiar names, three significant digits.
-pub fn size(bytes: u64) -> String {
-    if bytes == 1 {
-        return "1 byte".into();
-    }
-    if bytes < 1000 {
-        return format!("{bytes} bytes");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    let units = ["KB", "MB", "GB", "TB", "PB", "EB"];
-    // Rounds up to four digits from here on, so the next unit reads better.
-    while value >= 999.5 && unit + 1 < units.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    let digits = if value >= 99.95 { 0 } else if value >= 9.995 { 1 } else { 2 };
-    format!("{value:.digits$} {}", units[unit])
-}
-
-pub fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// "1 file", "1,204 files".
-pub fn plural(n: u64, one: &str) -> String {
-    format!("{} {one}{}", count(n), if n == 1 { "" } else { "s" })
-}
 
 pub fn percent(share: f32) -> String {
     match share {

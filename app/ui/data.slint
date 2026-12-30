@@ -85,6 +85,9 @@ export struct PlaceRow {
     empty: bool,
 }
 
+// One detail about the selected entry.
+export struct FactRow { label: string, value: string }
+
 // Something on the drive that can usually go.
 export struct SpareRow { id: int, name: string, detail: string, size: string, icon: image }
 
