@@ -3,7 +3,7 @@ resolver = "3"
 members = ["core", "app"]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 license = "MIT"
 
@@ -14,8 +14,15 @@ codegen-units = 16
 incremental = false
 strip = true
 
-# Shipped builds.
+# Shipped builds: small, except for the parts that scan, compare or draw the window.
 [profile.dist]
 inherits = "release"
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
+
+[profile.dist.package]
+loft_core.opt-level = 3
+blake3.opt-level = 3
+i-slint-renderer-software.opt-level = 3
+zeno.opt-level = 3

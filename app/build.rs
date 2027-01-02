@@ -7,6 +7,8 @@ fn main() {
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon_with_id("assets/icon.ico", "1");
+    // Without a manifest inside, Windows reads one next to the exe, and that can make it load a planted DLL.
+    res.set_manifest(include_str!("assets/app.manifest"));
     res.set("ProductName", "Loft");
     res.set("FileDescription", "Loft");
     res.set("CompanyName", "Kite Software");

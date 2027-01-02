@@ -81,7 +81,7 @@ Run it directly. Settings are kept in `%APPDATA%\Loft`, so the `.exe` can live a
 - Loft always asks before it removes something, and uses the Recycle Bin unless you choose otherwise.
 - Files that Windows needs get a clear warning, and the Delete button works after 10 seconds. Whole drives, and folders such as Windows, System32, Users and Program Files themselves, cannot be deleted from the app.
 - A duplicate that changed since the scan is left alone. A folder goes with everything that is in it at that moment.
-- Loft goes online only to check for a new version on SourceForge. It installs one only when you click Update, after verifying its SHA-256 checksum. You can turn the check off in Settings.
+- Loft goes online only to check for a new version on SourceForge. It installs one only when you click Update, after comparing it with the SHA-256 checksum on GitHub. You can turn the check off in Settings.
 
 ---
 
@@ -102,6 +102,12 @@ Build.bat both
 ```
 
 `Build.bat` runs the tests first. `Build.bat clean` removes the build cache.
+
+`Loft.exe` in this folder is the same file as the one in the [newest release](https://github.com/SanderNL10/Loft/releases/latest). To check your download, compare its SHA-256 with `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash Loft.exe
+```
 
 ---
 

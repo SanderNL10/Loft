@@ -728,8 +728,17 @@ fn some_files(path: &Path, most: usize) -> Vec<PathBuf> {
     files
 }
 
+/// Whether the open entry really is at `path`, a real path as `canonicalize` gives it. An empty folder can turn into a
+/// link while it is held open, and then everything opened through it is somewhere else.
+pub(crate) fn is_at(file: &File, path: &Path) -> bool {
+    let mut buf = vec![0u16; path.as_os_str().encode_wide().count() + 2];
+    let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED) } as usize;
+    // A longer path does not fit, and is another one anyway.
+    len > 0 && len < buf.len() && String::from_utf16_lossy(&buf[..len]).to_lowercase() == path.to_string_lossy().to_lowercase()
+}
+
 /// Opens an entry itself, never what a link leads to. A folder cannot be renamed or swapped while this is open.
-fn open_to_delete(path: &Path, is_dir: bool) -> io::Result<File> {
+pub(crate) fn open_to_delete(path: &Path, is_dir: bool) -> io::Result<File> {
     let (access, share) = if is_dir {
         (DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE)
     } else {
@@ -740,11 +749,11 @@ fn open_to_delete(path: &Path, is_dir: bool) -> io::Result<File> {
         .share_mode(share.0)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
         .open(path)?;
-    if file.metadata()?.is_dir() == is_dir { Ok(file) } else { Err(io::Error::other(CHANGED)) }
+    if file.metadata()?.is_dir() == is_dir && is_at(&file, path) { Ok(file) } else { Err(io::Error::other(CHANGED)) }
 }
 
 /// Deletes the entry that is open, also when it is read-only.
-fn delete_open(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn delete_open(file: &File, path: &Path) -> io::Result<()> {
     let handle = HANDLE(file.as_raw_handle());
     let how = FILE_DISPOSITION_FLAG_DELETE.0
         | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
@@ -803,7 +812,7 @@ impl Leftover {
 }
 
 /// Deletes for good, and goes on past what cannot go. Each folder is held open until everything in it is gone,
-/// so nothing on the way can be swapped for a link. A link goes itself and is never followed.
+/// and everything in it has to be at its real path when it is opened. A link goes itself and is never followed.
 fn erase(target: &Target) -> Result<(), String> {
     struct Level {
         path: PathBuf,
@@ -953,8 +962,16 @@ fn recycle(target: Target, owner: isize) -> Result<Option<Binned>, String> {
     if aborted || fs::symlink_metadata(&target.real).is_ok() {
         return Err("Not all of it could be deleted. Something may be in use".to_string());
     }
-    Ok(outcome.stored.take().map(|stored| Binned { original, stored }))
+    let binned = outcome.stored.take().map(|stored| Binned { original, stored });
+    if let (Some(binned), Ok(mut own)) = (&binned, OWN.lock()) {
+        own.push((binned.clone(), target.id, target.real.clone()));
+    }
+    Ok(binned)
 }
+
+/// What this run of the app moved to the Recycle Bin, and its real path before that. The history is a file that any
+/// program can change.
+static OWN: Mutex<Vec<(Binned, (u32, u64), PathBuf)>> = Mutex::new(Vec::new());
 
 const NOT_IN_BIN: &str = "It is no longer in the Recycle Bin";
 
@@ -997,30 +1014,72 @@ pub fn in_bin(binned: &Binned) -> bool {
 }
 
 /// Moves something from the Recycle Bin back to where it was. Never replaces anything.
-/// `own` is for what this run of the app deleted itself. The history is a file anyone can change, so without it
-/// nothing goes into the folders of Windows and programs.
-pub fn restore(binned: &Binned, own: bool) -> Result<(), String> {
+/// Only what this run of the app deleted itself goes back into the folders of Windows and programs.
+pub fn restore(binned: &Binned) -> Result<(), String> {
     let original = Path::new(&binned.original);
     let info = bin_record(binned).ok_or(NOT_IN_BIN)?;
     if !is_exact_name(original) {
         return Err("Windows cannot safely restore a name that ends in a dot or a space".to_string());
     }
-    match guard(original) {
-        Some((Guard::Never, reason)) => return Err(reason.to_string()),
-        Some(_) if !own => return Err("Open the Recycle Bin of Windows to restore this one".to_string()),
-        _ => {}
-    }
+    // Held, so that it cannot be exchanged until it is back.
+    let item = OpenOptions::new()
+        .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .open(&binned.stored)
+        .map_err(describe)?;
+    let id = file_id(&item);
+    let own = OWN.lock().ok().and_then(|own| own.iter().rfind(|(b, i, _)| b == binned && Some(*i) == id).map(|o| o.2.clone()));
+    let allowed = |path: &Path, own: bool| match guard(path) {
+        Some((Guard::Never, reason)) => Err(reason.to_string()),
+        Some(_) if !own => Err("Open the Recycle Bin of Windows to restore this one".to_string()),
+        _ => Ok(()),
+    };
+    allowed(original, own.is_some())?;
     if fs::symlink_metadata(original).is_ok() {
         return Err("Something with the same name is there already".to_string());
     }
     let folder = original.parent().ok_or(NOT_IN_BIN)?;
     fs::create_dir_all(folder).map_err(|e| format!("Its folder could not be made again: {}", describe(e)))?;
-    // Without flags this neither replaces nor copies, so it happens completely or not at all.
-    unsafe { MoveFileExW(PCWSTR(wide(&binned.stored).as_ptr()), PCWSTR(wide(original).as_ptr()), MOVE_FILE_FLAGS(0)) }
-        .map_err(|_| describe(io::Error::last_os_error()))?;
+    let folder = fs::canonicalize(folder).map_err(describe)?;
+    // A folder that is not empty cannot turn into a link, so until the end there is a file in it that nobody can remove.
+    let anchor = folder.join(format!("~loft-{}-{}.tmp", std::process::id(), id.map_or(0, |id| id.1)));
+    let held = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+        .share_mode(0)
+        .custom_flags((FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(&anchor);
+    match &held {
+        Ok(held) if !is_at(held, &anchor) => return Err(CHANGED.to_string()),
+        // Without administrator rights there is nothing to gain from a link, and some folders take folders but no files.
+        Err(e) if is_elevated() => return Err(describe(io::Error::new(e.kind(), e.to_string()))),
+        _ => {}
+    }
+    let to = folder.join(original.file_name().ok_or(NOT_IN_BIN)?);
+    // Its folder may have turned into a link to another place since.
+    allowed(&to, own.is_some_and(|real| real.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase()))?;
+    move_open(&item, &to).map_err(describe)?;
+    drop(held);
     // Only the note about it is left, which Windows ignores without its twin.
     let _ = fs::remove_file(info);
     Ok(())
+}
+
+/// Moves the entry that is open. Neither replaces nor copies, so it happens completely or not at all.
+fn move_open(file: &File, to: &Path) -> io::Result<()> {
+    let name = wide(to);
+    let bytes = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + size_of_val(name.as_slice());
+    let mut buf = vec![0u64; bytes.div_ceil(8).max(size_of::<FILE_RENAME_INFO>().div_ceil(8))];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` is zeroed, aligned, and has room for the name and its closing zero behind the fixed fields.
+    unsafe {
+        (*info).FileNameLength = (size_of_val(name.as_slice()) - 2) as u32;
+        (&raw mut (*info).FileName).cast::<u16>().copy_from_nonoverlapping(name.as_ptr(), name.len());
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), bytes as u32)
+    }
+    .map_err(|_| io::Error::last_os_error())
 }
 
 /// After how many days Storage Sense clears the Recycle Bin, or `None` when Windows has no schedule for it.
@@ -1163,7 +1222,8 @@ fn quote(argument: &OsStr) -> OsString {
     out
 }
 
-fn system_folder(id: &GUID) -> Result<PathBuf, String> {
+/// By its known id: environment variables can be changed by any program.
+pub fn system_folder(id: &GUID) -> Result<PathBuf, String> {
     known_folder(id).ok_or_else(|| "A Windows folder could not be found".to_string())
 }
 
@@ -1172,6 +1232,16 @@ fn explorer(prefix: &str, path: &Path) -> Result<(), String> {
     argument.push(quote(path.as_os_str()));
     Command::new(system_folder(&FOLDERID_Windows)?.join("explorer.exe"))
         .raw_arg(argument)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Explorer did not start: {e}"))
+}
+
+/// A web page or a place in Windows. Explorer opens it as the signed-in user, also from an elevated window:
+/// any program may decide what such an address starts, and that must not run as administrator.
+pub fn open_address(address: &str) -> Result<(), String> {
+    Command::new(system_folder(&FOLDERID_Windows)?.join("explorer.exe"))
+        .arg(address)
         .spawn()
         .map(drop)
         .map_err(|e| format!("Explorer did not start: {e}"))
@@ -1242,6 +1312,10 @@ pub fn open_terminal(path: &Path) -> Result<(), String> {
 /// Call from the window's thread: the dialog lives as long as its message loop.
 pub fn show_properties(path: &Path) -> Result<(), String> {
     existing(path)?;
+    // Programs can add to this dialog, and would run as administrator.
+    if is_elevated() {
+        return Err("Close the administrator window to see properties".to_string());
+    }
     shell_execute(Some(w!("properties")), path.as_os_str(), None, SEE_MASK_INVOKEIDLIST)
         .map_err(|e| format!("Could not show properties: {}", e.message()))
 }
@@ -1514,17 +1588,18 @@ mod tests {
 
         // Its place is taken: nothing is replaced, and it stays in the bin.
         fs::write(&file, "newer").unwrap();
-        assert!(restore(&bin[0], false).unwrap_err().contains("already"));
+        assert!(restore(&bin[0]).unwrap_err().contains("already"));
         assert!(in_bin(&bin[0]) && fs::read(&file).unwrap() == b"newer");
         // The folder it was in is gone as well.
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
         for binned in &bin {
-            restore(binned, false).unwrap();
+            restore(binned).unwrap();
             assert!(!in_bin(binned));
-            assert_eq!(restore(binned, false), Err(NOT_IN_BIN.to_string()));
+            assert_eq!(restore(binned), Err(NOT_IN_BIN.to_string()));
         }
         assert_eq!(fs::read(&file).unwrap(), b"hello");
         assert_eq!(fs::read(tree.join(r"inner\a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "no helper file stays");
 
         let removed = remove(&[seen(&file)], Removal::Permanent, false, 0).unwrap();
         assert_eq!(removed.bin, [None]);
@@ -1540,10 +1615,10 @@ mod tests {
         let forged = Binned { stored: outside.clone().into(), ..binned.clone() };
         let plain = Binned { stored: dir.file("plain.txt", b"1").into(), ..binned.clone() };
         for bad in [&elsewhere, &forged, &plain] {
-            assert_eq!(restore(bad, true), Err(NOT_IN_BIN.to_string()));
+            assert_eq!(restore(bad), Err(NOT_IN_BIN.to_string()));
         }
         assert!(outside.exists() && gone(&dir.path("other.txt")));
-        restore(&binned, false).unwrap();
+        restore(&binned).unwrap();
         for info in [&b""[..], &[2, 0, 0, 0, 0, 0, 0, 0], &[0xFF; 40]] {
             assert_eq!(recorded_path(info), None);
         }
@@ -1694,11 +1769,11 @@ mod tests {
         fs::write(&note, info).unwrap();
         let forged = Binned { original: target.clone().into(), ..binned.clone() };
         if in_bin(&forged) {
-            assert!(restore(&forged, false).unwrap_err().contains("Recycle Bin of Windows"));
+            assert!(restore(&forged).unwrap_err().contains("Recycle Bin of Windows"));
             assert!(gone(&target));
         }
         fs::write(&note, before).unwrap();
-        restore(&binned, false).unwrap();
+        restore(&binned).unwrap();
     }
 
     #[test]
@@ -1744,6 +1819,17 @@ mod tests {
         above.root = dir.path(r"scanned\old");
         assert_eq!(remove(&[above], Removal::Permanent, false, 0).unwrap().failed, []);
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn what_is_opened_through_a_link_is_not_deleted() {
+        let dir = TestDir::new();
+        let kept = dir.file(r"target\kept.txt", b"keep me");
+        // As when a folder turns into a link after its names were read.
+        junction(&dir.path("turned"), &dir.path("target"));
+        let real = fs::canonicalize(&dir.0).unwrap();
+        assert!(open_to_delete(&real.join(r"turned\kept.txt"), false).is_err());
+        assert!(open_to_delete(&real.join(r"target\kept.txt"), false).is_ok() && kept.exists());
     }
 
     #[test]

@@ -189,7 +189,6 @@ export component MainWindow inherits Window {
                         current: App.page == Page.folders ? 0 : App.page == Page.map ? 1 : App.page == Page.largest ? 2
                             : App.page == Page.duplicates ? 3 : App.page == Page.cleanup ? 4 : -1;
                         picked(i) => {
-                            App.tap();
                             App.show(i == 0 ? Page.folders : i == 1 ? Page.map : i == 2 ? Page.largest : i == 3 ? Page.duplicates : Page.cleanup);
                         }
                     }

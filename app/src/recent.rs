@@ -8,7 +8,6 @@ use loft_core::ops::{self, Binned};
 use loft_core::recent::{self, Batch, Item};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
-use crate::sound::{self, Sound};
 use crate::state::{State, ui};
 use crate::{App, DeletedRow, Page, format};
 
@@ -144,10 +143,8 @@ impl State {
             return self.fail("This is no longer in Recently Deleted.");
         };
         self.removing = true;
-        // Only this run of the app is sure about what it deleted itself.
-        let own = self.recent_nodes.contains_key(&id);
         std::thread::spawn(move || {
-            let (done, failed) = recent::restore(&batch, own);
+            let (done, failed) = recent::restore(&batch);
             ui(move |s| s.restored(&batch, &done, &failed));
         });
     }
@@ -172,7 +169,6 @@ impl State {
         if let Some(why) = unsaved {
             return self.fail(&why);
         }
-        sound::play(Sound::Success);
         if shown < done.len() && self.index.is_some() {
             self.toast(&format!("Restored {}. Scan again to see it here.", batch.name));
         } else if self.app().get_page() == Page::Deleted {

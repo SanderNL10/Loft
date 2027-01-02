@@ -1,4 +1,4 @@
-﻿# Tests the code and builds the portable exes. They land next to Build.bat, and in dist\ with their checksums for a release.
+﻿# Tests the code and builds the portable exes. They land next to Build.bat, with their checksums.
 param([ValidateSet('', 'x64', 'arm64', 'both', 'clean')][string]$Mode = '', [switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
@@ -74,7 +74,7 @@ try {
     # Keeps private build paths out of the exes. This variable replaces the flags in .cargo\config.toml, so they are repeated.
     # The unit separator lets a user folder contain spaces.
     $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static', '-C', 'link-arg=/OPT:REF', '-C', 'link-arg=/OPT:ICF',
-        "--remap-path-prefix=$env:USERPROFILE=~") -join [char]0x1f
+        '-C', 'link-arg=/DEPENDENTLOADFLAG:0x800', "--remap-path-prefix=$env:USERPROFILE=~") -join [char]0x1f
 
     $builds = @(
         @{ Mode = 'x64'; Target = 'x86_64-pc-windows-msvc'; Dir = 'target'; Out = 'Loft.exe' },
@@ -95,16 +95,14 @@ try {
     foreach ($b in $builds) { $b.Run.WaitForExit() }
     foreach ($b in $builds) { if ($b.Run.ExitCode -ne 0) { throw "The $($b.Mode) build failed." } }
 
-    New-Item -ItemType Directory -Force dist | Out-Null
     foreach ($b in $builds) {
         $built = "$($b.Dir)\$($b.Target)\dist\Loft.exe"
-        Copy-Item $built "dist\$($b.Out)" -Force
         try { Copy-Item $built $b.Out -Force } catch { throw "$($b.Out) is in use. Close Loft and build again." }
     }
-    $lines = Get-ChildItem dist -Filter 'Loft*.exe' | Sort-Object Name | ForEach-Object {
+    $lines = Get-ChildItem . -Filter 'Loft*.exe' | Sort-Object Name | ForEach-Object {
         '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
     }
-    [IO.File]::WriteAllLines("$root\dist\SHA256SUMS.txt", [string[]]$lines, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllLines("$root\SHA256SUMS.txt", [string[]]$lines, [Text.Encoding]::ASCII)
 
     Write-Host ''
     foreach ($b in $builds) { Done ('{0}  {1:N1} MB' -f "$root\$($b.Out)", ((Get-Item $b.Out).Length / 1MB)) }

@@ -9,13 +9,14 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use loft_core::ops;
 use loft_core::updater::{CURRENT_VERSION, is_newer};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{FOLDERID_System, IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_ICONWARNING, MessageBoxW};
 use windows::core::{Interface, PCWSTR, w};
 
@@ -113,10 +114,13 @@ fn copy_exe(from: &Path, to: &Path) -> io::Result<()> {
 /// Deletes the copy in `programs` once this process, which may be that copy, is gone. Nothing else in there is touched.
 fn remove_copy(programs: &Path) -> io::Result<()> {
     const NO_WINDOW: u32 = 0x0800_0000;
+    let system = ops::system_folder(&FOLDERID_System).map_err(io::Error::other)?;
     // The folder is not part of the command, so no name can change what it does.
-    Command::new("cmd.exe")
+    Command::new(system.join("cmd.exe"))
         .raw_arg(r"/d /c ping -n 3 127.0.0.1 >nul & del /q Loft\Loft.exe Loft\Loft.exe.old Loft\Loft.exe.new & rmdir Loft")
         .current_dir(programs)
+        // Or a ping.exe in that folder would run.
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
         .creation_flags(NO_WINDOW)
         .spawn()
         .map(drop)

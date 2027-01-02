@@ -571,7 +571,6 @@ impl State {
         if dialog.wait > 0 {
             count_down(self.dialog_turn);
         }
-        sound::play(if dialog.wait > 0 { Sound::Alert } else { Sound::Notice });
     }
 
     pub fn dialog_done(&mut self, accepted: bool) {
@@ -647,7 +646,7 @@ impl State {
             };
         }
         let trouble = !removed.failed.is_empty() || unsaved.is_some() || plan.how == Removal::Recycle && lost > 0;
-        sound::play(if trouble { Sound::Alert } else { Sound::Success });
+        sound::play(if trouble { Sound::Trouble } else { Sound::Done });
         self.toast_undo(&unsaved.unwrap_or(message), id, recycled);
         if gone.is_empty() {
             return;

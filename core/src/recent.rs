@@ -71,11 +71,10 @@ pub fn prune(list: &mut Vec<Batch>, keep_hours: u32, now: u64) {
 }
 
 /// Puts back what the bin still holds, and says what came back and what did not.
-/// `own` is for what this run of the app deleted itself.
-pub fn restore(batch: &Batch, own: bool) -> (Vec<Binned>, Vec<String>) {
+pub fn restore(batch: &Batch) -> (Vec<Binned>, Vec<String>) {
     let (mut done, mut failed) = (Vec::new(), Vec::new());
     for binned in batch.items.iter().filter_map(|i| i.bin.as_ref()) {
-        match ops::restore(binned, own) {
+        match ops::restore(binned) {
             Ok(()) => done.push(binned.clone()),
             Err(why) => {
                 let name = Path::new(&binned.original).file_name().unwrap_or(&binned.original);
@@ -183,14 +182,14 @@ mod tests {
         assert_eq!((list[0].in_bin(), list[0].size(), list[0].recycled()), (2, 4, true));
         // One place is taken, so that one stays in the history.
         dir.file("loft_test_2", b"new");
-        let (done, failed) = restore(&list[0], false);
+        let (done, failed) = restore(&list[0]);
         assert_eq!((done.len(), failed.len()), (1, 1));
         assert!(failed[0].contains("loft_test_2"), "{failed:?}");
         let id = list[0].id;
         forget(&mut list, id, &done);
         assert_eq!((list[0].items.len(), list[0].in_bin()), (1, 1));
         fs::remove_file(dir.path("loft_test_2")).unwrap();
-        let (done, failed) = restore(&list[0], false);
+        let (done, failed) = restore(&list[0]);
         assert_eq!(failed, [] as [String; 0]);
         forget(&mut list, id, &done);
         assert!(list.is_empty() && dir.path("loft_test_1").exists() && dir.path("loft_test_2").exists());

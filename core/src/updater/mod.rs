@@ -20,6 +20,8 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitFo
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SF_BEST_RELEASE_URL: &str = "https://sourceforge.net/projects/loft/best_release.json";
 const SF_FILES_PREFIX: &str = "https://sourceforge.net/projects/loft/files/";
+/// The checksums come from another place than the exe, so nobody who controls only one of them can push an update.
+const CHECKSUMS_PREFIX: &str = "https://github.com/SanderNL10/Loft/releases/download/";
 const MAX_REDIRECTS: usize = 6;
 const MAX_DOWNLOAD_BYTES: u64 = 80 * 1024 * 1024; // 80 MB safety cap
 const NO_SUCH_FILE: &str = "File not found on SourceForge";
@@ -132,8 +134,8 @@ pub fn parse_sha256sums_for_asset(text: &str, asset_name: &str) -> Option<String
     None
 }
 
-/// Parses SourceForge `best_release.json`, returning `(tag, optional_x64_sha256)`.
-fn parse_sf_best_release(raw: &[u8]) -> Result<Option<(String, Option<String>)>, String> {
+/// The tag of the newest release in `best_release.json` of SourceForge.
+fn parse_sf_best_release(raw: &[u8]) -> Result<Option<String>, String> {
     let val: serde_json::Value =
         serde_json::from_slice(raw).map_err(|_| "Invalid response from SourceForge".to_string())?;
     if !val.is_object() {
@@ -154,15 +156,11 @@ fn parse_sf_best_release(raw: &[u8]) -> Result<Option<(String, Option<String>)>,
     if tag.is_empty() || tag == "." || tag == ".." || tag.contains(['\\', '?', '#']) {
         return Err("Invalid release tag from SourceForge".to_string());
     }
-    let sha256 = windows
-        .get("sha256sum")
-        .and_then(|v| v.as_str())
-        .and_then(normalize_sha256);
-    Ok(Some((tag.to_string(), sha256)))
+    Ok(Some(tag.to_string()))
 }
 
 /// `None` when the project has nothing to offer yet.
-fn best_release(response: Result<Vec<u8>, String>) -> Result<Option<(String, Option<String>)>, String> {
+fn best_release(response: Result<Vec<u8>, String>) -> Result<Option<String>, String> {
     match response {
         Ok(raw) => parse_sf_best_release(&raw),
         Err(e) if e == http::NOT_FOUND || e == NO_SUCH_FILE => Ok(None),
@@ -170,28 +168,21 @@ fn best_release(response: Result<Vec<u8>, String>) -> Result<Option<(String, Opt
     }
 }
 
-/// Resolves the required SHA-256 for an asset. ARM64 fails closed without an entry in `SHA256SUMS.txt`.
-fn resolve_sf_sha256(
-    arch: &str,
-    tag: &str,
-    asset_name: &str,
-    sums_text: Option<&str>,
-    best_release_sha256: Option<&str>,
-) -> Result<String, String> {
-    if let Some(text) = sums_text {
-        if let Some(hash) = parse_sha256sums_for_asset(text, asset_name) {
-            return Ok(hash);
-        }
-    }
-    // Legacy best_release.json only carries the x64 hash; never apply it to ARM64.
-    if arch == "x86_64" {
-        if let Some(hash) = best_release_sha256.and_then(normalize_sha256) {
-            return Ok(hash);
-        }
-    }
-    Err(format!(
-        "Release {tag} has no verified SHA-256 checksum for {asset_name}"
-    ))
+fn is_checksum_host(host: &str) -> bool {
+    matches!(host, "github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+}
+
+/// The SHA-256 that `asset_name` must have. Without one there is no update.
+fn published_sha256(tag: &str, asset_name: &str) -> Result<String, String> {
+    let mut request = sf_request(None, http::QUICK);
+    request.check = |host, _| {
+        if is_checksum_host(host) { Ok(()) } else { Err("Blocked redirect to untrusted host".to_string()) }
+    };
+    let sums = http::get(&format!("{CHECKSUMS_PREFIX}{tag}/SHA256SUMS.txt"), &request)
+        .and_then(|r| r.into_bytes(64 * 1024))
+        .map_err(|e| format!("Could not fetch the checksums: {e}"))?;
+    parse_sha256sums_for_asset(&String::from_utf8_lossy(&sums), asset_name)
+        .ok_or_else(|| format!("Release {tag} has no checksum for {asset_name}"))
 }
 
 fn is_allowed_cleanup_target(exe_path: &Path, candidate: &Path) -> bool {
@@ -205,7 +196,7 @@ fn is_allowed_cleanup_target(exe_path: &Path, candidate: &Path) -> bool {
 /// SourceForge's `/files/.../download` analytics endpoint so every update counts.
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     let release = best_release(sf_https_get(SF_BEST_RELEASE_URL, Some("application/json"), 256 * 1024))?;
-    let Some((tag, best_release_sha256)) = release else {
+    let Some(tag) = release else {
         return Ok(None);
     };
     if !is_newer(&tag, CURRENT_VERSION) {
@@ -219,23 +210,7 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
         return Err("Blocked unexpected download URL".to_string());
     }
 
-    let sums_url = format!("{SF_FILES_PREFIX}{tag}/SHA256SUMS.txt/download");
-    let sums_text = match sf_https_get(&sums_url, None, 64 * 1024) {
-        Ok(b) => String::from_utf8(b).ok(),
-        Err(err) => {
-            if best_release_sha256.is_none() || arch != "x86_64" {
-                return Err(format!("Could not fetch SHA256SUMS.txt: {err}"));
-            }
-            None
-        }
-    };
-    let sha256 = resolve_sf_sha256(
-        arch,
-        &tag,
-        asset_name,
-        sums_text.as_deref(),
-        best_release_sha256.as_deref(),
-    )?;
+    let sha256 = published_sha256(&tag, asset_name)?;
 
     let notes_url = format!("{SF_FILES_PREFIX}{tag}/release-notes.md/download");
     let readme_url = format!("{SF_FILES_PREFIX}{tag}/README.md/download");
@@ -492,19 +467,15 @@ mod tests {
 
     #[test]
     fn parses_sf_best_release_json() {
-        let hash = "a".repeat(64);
         let json = serde_json::json!({
             "platform_releases": {
                 "windows": {
-                    "filename": "/v3.0.0/Loft.exe",
-                    "sha256sum": hash
+                    "filename": "/v3.0.0/Loft.exe"
                 }
             }
         });
         let release = parse_sf_best_release(json.to_string().as_bytes()).expect("valid JSON");
-        let (tag, sha) = release.expect("a Windows release");
-        assert_eq!(tag, "v3.0.0");
-        assert_eq!(sha.as_deref(), Some(hash.as_str()));
+        assert_eq!(release.as_deref(), Some("v3.0.0"));
 
         let bad_tag = serde_json::json!({
             "platform_releases": {
@@ -531,27 +502,21 @@ mod tests {
     }
 
     #[test]
-    fn arm64_fails_closed_without_sha256sums_entry() {
-        let x64_hash = "3".repeat(64);
-        // x64 falls back to best_release.json legacy sha256sum
-        let x64 = resolve_sf_sha256("x86_64", "v3.0.0", "Loft.exe", None, Some(&x64_hash))
-            .expect("x64 legacy fallback");
-        assert_eq!(x64, x64_hash);
+    fn checksums_only_come_from_github() {
+        assert!(is_checksum_host("github.com") && is_checksum_host("release-assets.githubusercontent.com"));
+        for other in ["sourceforge.net", "raw.githubusercontent.com", "github.com.evil.example", ""] {
+            assert!(!is_checksum_host(other), "{other}");
+        }
+    }
 
-        // ARM64 MUST fail closed if SHA256SUMS.txt is missing or lacks Loft-arm64.exe
-        assert!(
-            resolve_sf_sha256("aarch64", "v3.0.0", "Loft-arm64.exe", None, Some(&x64_hash))
-                .is_err()
-        );
-        let only_x64 = format!("{x64_hash}  Loft.exe\n");
-        assert!(resolve_sf_sha256(
-            "aarch64",
-            "v3.0.0",
-            "Loft-arm64.exe",
-            Some(&only_x64),
-            Some(&x64_hash)
-        )
-        .is_err());
+    #[test]
+    #[ignore = "asks GitHub; run explicitly"]
+    fn live_checksums_of_a_release() {
+        for asset in ALLOWED_ASSETS {
+            assert_eq!(published_sha256("v1.2.0", asset).expect("published").len(), 64);
+        }
+        assert!(published_sha256("v1.2.0", "other.exe").is_err());
+        assert!(published_sha256("v0.0.1", ALLOWED_ASSETS[0]).is_err());
     }
 
     #[test]

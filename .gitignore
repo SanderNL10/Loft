@@ -1,5 +1,4 @@
 /target*/
-/dist/
-/*.exe
+/*-arm64.exe
 *.vhdx
 *.log

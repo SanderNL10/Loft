@@ -86,7 +86,7 @@ impl State {
             };
             ui(move |s| {
                 s.places_busy = false;
-                sound::play(if freed { Sound::Success } else { Sound::Alert });
+                sound::play(if freed { Sound::Done } else { Sound::Trouble });
                 s.toast(&message);
                 s.load_places();
                 s.load_volumes();
@@ -260,6 +260,10 @@ impl State {
     }
 
     pub fn update_action(&mut self) {
+        // The new exe waits in a folder where any program could swap it, and it would start as administrator.
+        if self.elevated && matches!(self.app().get_update_state(), AVAILABLE | READY) {
+            return self.toast("Close this administrator window and open Loft again to update.");
+        }
         match self.app().get_update_state() {
             AVAILABLE => self.download_update(),
             READY => {

@@ -245,7 +245,7 @@ impl State {
 
     /// A message about something that did not work.
     pub fn fail(&mut self, text: &str) {
-        sound::play(Sound::Alert);
+        sound::play(Sound::Trouble);
         self.toast(text);
     }
 
@@ -365,7 +365,6 @@ impl State {
         self.root = root.clone();
         self.allow_fast = allow_fast;
 
-        sound::play(Sound::Start);
         let mut scan = scan::start(root, allow_fast);
         let events = std::mem::replace(&mut scan.events, mpsc::channel().1);
         self.scan = Some(scan);
@@ -451,7 +450,6 @@ impl State {
 
     pub fn cancel_scan(&mut self) {
         if self.scan.take().is_some() {
-            sound::play(Sound::Stop);
             self.scan_gen += 1;
             self.scan_stopped();
         }
@@ -488,7 +486,7 @@ impl State {
                 return self.scan_stopped();
             }
         };
-        sound::play(Sound::Success);
+        sound::play(Sound::Done);
         self.forget_scan();
         let mut note = if result.fast {
             format!("Fast scan, {}", format::seconds(result.elapsed.as_secs_f64()))

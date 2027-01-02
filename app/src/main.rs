@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use loft_core::{settings, updater};
+use loft_core::{ops, scan, settings, updater};
 use slint::{CloseRequestResponse, ModelRc, PhysicalPosition, PhysicalSize, Timer, TimerMode, VecModel};
 
 use state::{State, with};
@@ -61,6 +61,10 @@ fn parse_size(text: &str) -> Option<(f32, f32)> {
 }
 
 fn main() {
+    win::only_system_dlls();
+    if scan::is_elevated() {
+        win::only_trusted_links();
+    }
     if updater::handle_update_cli_args() {
         return;
     }
@@ -97,7 +101,6 @@ fn run(window: MainWindow, args: Args) -> Result<(), slint::PlatformError> {
     window.global::<Theme>().set_motion(settings.effects && win::animations_on());
     if !shooting && settings.sounds {
         sound::set_enabled(true);
-        sound::warm();
     }
     if shooting {
         let (width, height) = args.size.unwrap_or((1180.0, 760.0));
@@ -126,7 +129,10 @@ fn run(window: MainWindow, args: Args) -> Result<(), slint::PlatformError> {
     state.load_programs();
     if !shooting {
         state.load_recent();
-        install::register();
+        // The normal start before this one did it, and an administrator should not write into folders of the user.
+        if !state.elevated {
+            install::register();
+        }
     }
     if settings.check_updates {
         state.check_updates(false);
@@ -175,7 +181,6 @@ fn wire(window: &MainWindow) {
             })
         };
     }
-    app.on_tap(|| sound::play(sound::Sound::Tap));
     on!(on_show, |s, page| s.show(page));
     on!(on_cancel_scan, |s| s.cancel_scan());
     on!(on_rescan, |s| s.rescan());
@@ -256,7 +261,5 @@ const LINKS: [(&str, &str); 3] = [
 
 fn open_link(which: &str) {
     let Some((_, url)) = LINKS.iter().find(|link| link.0 == which) else { return };
-    // Explorer opens it as the signed-in user, also from an elevated window.
-    let explorer = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("explorer.exe");
-    let _ = std::process::Command::new(explorer).arg(url).spawn();
+    let _ = ops::open_address(url);
 }

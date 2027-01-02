@@ -14,12 +14,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_LocalAppData, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW,
-    SHQUERYRBINFO, SHQueryRecycleBinW, ShellExecuteW,
+    SHQUERYRBINFO, SHQueryRecycleBinW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
-use crate::ops::known_folder;
+use crate::ops::{self, known_folder};
 
 const REPARSE: u32 = 0x400;
 /// Newer files may belong to something that still runs.
@@ -80,15 +79,11 @@ pub fn clean(id: PlaceId) -> Result<u64, String> {
 }
 
 pub fn open_storage_settings() {
-    unsafe {
-        ShellExecuteW(None, w!("open"), w!("ms-settings:storagesense"), None, None, SW_SHOWNORMAL);
-    }
+    let _ = ops::open_address("ms-settings:storagesense");
 }
 
 pub fn open_recycle_bin() {
-    unsafe {
-        ShellExecuteW(None, w!("open"), w!("shell:RecycleBinFolder"), None, None, SW_SHOWNORMAL);
-    }
+    let _ = ops::open_address("shell:RecycleBinFolder");
 }
 
 /// Bytes and items in all bins.
@@ -108,8 +103,14 @@ fn temp_folder() -> Result<PathBuf, String> {
 }
 
 fn clean_folder(folder: &Path) -> Result<u64, String> {
-    pin(folder).map_err(|e| format!("The temp folder cannot be cleaned: {e}"))?;
-    Ok(sweep_folder(folder, true).0)
+    let fail = |e: io::Error| format!("The temp folder cannot be cleaned: {e}");
+    let held = pin(folder).map_err(fail)?;
+    // Everything below is compared with its real path.
+    let real = fs::canonicalize(folder).map_err(fail)?;
+    if !ops::is_at(&held, &real) {
+        return Err(fail(io::Error::other("it is a link")));
+    }
+    Ok(sweep_folder(&real, true).0)
 }
 
 /// Opens a real folder so that it cannot be swapped for a link while its entries are handled.
@@ -150,7 +151,7 @@ fn sweep_folder(folder: &Path, delete: bool) -> (u64, u64) {
             total = (total.0 + inside.0, total.1 + inside.1);
             if delete && old {
                 // Fails unless empty.
-                let _ = fs::remove_dir(&path);
+                let _ = ops::open_to_delete(&path, true).and_then(|held| ops::delete_open(&held, &path));
             }
         } else if is_old(&meta) && (!delete || delete_unused(&path)) {
             total = (total.0 + meta.len(), total.1 + 1);
@@ -173,6 +174,7 @@ fn delete_unused(path: &Path) -> bool {
         file.metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & REPARSE == 0 && is_old(&m));
     let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
     still_old
+        && ops::is_at(&file, path)
         && unsafe {
             SetFileInformationByHandle(
                 HANDLE(file.as_raw_handle()),

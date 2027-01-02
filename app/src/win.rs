@@ -15,7 +15,11 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+use windows::Win32::System::SystemServices::{
+    PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY, PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY_0,
+};
+use windows::Win32::System::Threading::{GetCurrentThreadId, ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, ITaskbarList3, SIGDN_FILESYSPATH,
@@ -26,6 +30,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+/// Windows loads its own parts only from its own folder. Otherwise a planted DLL next to this exe, as in Downloads, would run.
+/// The linker flag in `.cargo/config.toml` does the same for what is loaded before `main`.
+pub fn only_system_dlls() {
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+/// As administrator, folder links made by programs without those rights are not followed. They could otherwise send
+/// what Loft deletes, restores or saves to another place. Older Windows 10 does not know this, so `ops` checks too.
+pub fn only_trusted_links() {
+    let policy = PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY {
+        Anonymous: PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY_0 { Flags: 1 },
+    };
+    let _ = unsafe { SetProcessMitigationPolicy(ProcessRedirectionTrustPolicy, (&raw const policy).cast(), size_of_val(&policy)) };
+}
 
 /// Runs `f` with COM ready, as the shell expects. Only for worker threads.
 pub fn with_com<R>(f: impl FnOnce() -> R) -> R {
