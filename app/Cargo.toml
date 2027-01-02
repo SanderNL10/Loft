@@ -2,7 +2,7 @@
 name = "loft"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Disk space analyzer for Windows 10 and 11"
 publish = false
 
